@@ -20,8 +20,9 @@ Owner scope decision: 2026-10-19.
   agent never does.
 - Website, domain/DNS, GA4, GSC, Umami, SEO, marketing email-domain setup,
   competitor comparisons, keyword/trademark research and promotional demos belong
-  to the private `AIAgentLbs/meetontrack-website` repository, deployed by
-  Coolify on 5.78.46.146 (owner decision 2026-10-20). Its single website backlog
+  to the private `aiagentlbs/meetontrack-website` repository on the self-hosted
+  GitLab (git.aiagentlbs.com; moved from GitHub 2026-11-28, the GitHub copy is
+  archived), deployed by Coolify on 5.78.46.146 (owner decision 2026-10-20). Its single website backlog
   is root `SITE_TODO.md` (local sibling checkout
   `../meetontrack-website/SITE_TODO.md`). Keep only a cross-reference here.
 - This repository is the public `AIAgentLbs/meetontrack`. It also hosts the
