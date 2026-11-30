@@ -23,6 +23,12 @@ before the call, and the window goes behind the meeting app.
 - What came up during the call is a feed stamped with the call minute, newest
   first, each item saying what to do about it.
 - Two new nudges: "N questions still open" and "the talk left the agenda".
+- An empty call screen says why it is empty. Seen 2026-11-24 on a 25-minute
+  call with no memo bound: recording healthy, the live analysis ran every
+  cycle and answered "no new signal", and all four columns showed only their
+  placeholders, so the owner asked "why is it empty, the recording is on".
+  The screen states when the conversation was last checked and that nothing
+  was worth showing, and that no memo is bound to this call.
 - The window can stay above other apps and is not visible to the other side
   in a screen share.
 - One layout that works from 400 px wide (side window) to full width.
