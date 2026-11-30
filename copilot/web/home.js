@@ -289,15 +289,38 @@ const homeMarks = (memoView, line) => {
   return marks ? [" ", textNode("span", "marks", marks)] : [];
 };
 
-// Add contact (MEETONTRACK-213): one dialog with the invite's outside people, names editable, then one click writes
-// them to the connected CRM and/or folder; the server then writes the memo again with them as sources.
-function homeAddContact(meeting, targets, opener) {
+// Add contact (MEETONTRACK-213): one dialog names where the invite's outside people go (the CRM, a folder path) and
+// lets the names be edited; the server writes only to the destinations shown and refuses (409) when what is connected
+// changed meanwhile, then the dialog shows the new ones and asks again. A destination that failed stays listed as
+// failed and is the only one a retry writes to; Add contact stays on the row until every confirmed one succeeded.
+const homeContactFailed = new Map(); // event id -> kinds of confirmed destinations that failed
+const homeContactKey = target => `${target.kind}|${target.path || ""}`;
+
+function homeAddContact(meeting, opener) {
   const dialog = document.createElement("dialog");
   dialog.className = "meeting-boundary-dialog";
   const heading = textNode("h2", "", t("home.add_contact"));
   heading.id = "home-contact-heading";
   dialog.setAttribute("aria-labelledby", heading.id);
-  dialog.append(heading, textNode("p", "", t(`home.add_contact_where.${targets.join("_")}`)));
+  const list = textNode("ul", "contact-destinations", "");
+  dialog.append(heading, textNode("p", "", t("home.add_contact_to")), list);
+  let targets = [];
+  const status = new Map(); // kind -> "done" | "failed"
+  const showTargets = () => {
+    targets = window.agendaData?.contact_targets || [];
+    list.replaceChildren(...targets.map(target => {
+      const item = homeBreakable("li", "", t(`home.contact_dest.${target.kind}`, { label: target.label || "", path: target.path || "" }));
+      item.dataset.kind = target.kind;
+      if (status.has(target.kind)) item.append(" ", textNode("span", `contact-${status.get(target.kind)}`,
+        t(status.get(target.kind) === "done" ? "home.contact_done" : "home.contact_failed")));
+      return item;
+    }));
+  };
+  for (const kind of homeContactFailed.get(meeting.event_id) || []) status.set(kind, "failed");
+  for (const target of window.agendaData?.contact_targets || []) {
+    if (status.size && !status.has(target.kind)) status.set(target.kind, "done");
+  }
+  showTargets();
   const rows = meeting.contact_people.map(person => {
     const box = Object.assign(document.createElement("input"), { type: "checkbox", checked: true });
     const label = document.createElement("label");
@@ -311,19 +334,41 @@ function homeAddContact(meeting, targets, opener) {
   error.setAttribute("role", "alert");
   const buttons = textNode("div", "meeting-boundary-actions", "");
   const cancel = textNode("button", "quiet-button", t("meeting.cancel"));
-  const confirm = textNode("button", "primary-button", t("home.add_contact_confirm"));
+  const failedKinds = () => [...status].filter(([, value]) => value === "failed").map(([kind]) => kind);
+  const confirm = textNode("button", "primary-button", t(failedKinds().length ? "home.add_contact_retry" : "home.add_contact_confirm"));
   cancel.type = confirm.type = "button";
   cancel.addEventListener("click", () => dialog.close());
   confirm.addEventListener("click", async () => {
     const people = rows.filter(row => row.box.checked).map(row => ({ email: row.email, name: row.name.value.trim() }));
     if (!people.length) return dialog.close();
+    const retry = failedKinds();
     confirm.disabled = true;
+    error.textContent = "";
     try {
-      await post("/api/contacts", { event_id: meeting.event_id, people });
-      dialog.close();
+      const { results } = await post("/api/contacts", { event_id: meeting.event_id, people,
+        destinations: targets.map(({ kind, path }) => (path ? { kind, path } : { kind })), ...(retry.length ? { only: retry } : {}) });
+      for (const [kind, result] of Object.entries(results || {})) status.set(kind, result.error ? "failed" : "done");
+      const failed = failedKinds();
+      if (failed.length) homeContactFailed.set(meeting.event_id, failed);
+      else homeContactFailed.delete(meeting.event_id);
+      if (!failed.length) dialog.close();
+      else {
+        showTargets();
+        error.textContent = t("home.add_contact_partial");
+        confirm.textContent = t("home.add_contact_retry");
+      }
       await refreshAgenda();
-    } catch {
-      error.textContent = t("home.add_contact_failed");
+    } catch (failure) {
+      if (failure.status === 409) {  // destinations changed: show what is connected now and ask again
+        status.clear();
+        homeContactFailed.delete(meeting.event_id);
+        await refreshAgenda().catch(() => {});
+        showTargets();
+        confirm.textContent = t("home.add_contact_confirm");
+        error.textContent = t("home.add_contact_changed");
+        if (!targets.length) dialog.close();
+      } else error.textContent = t("home.add_contact_failed");
+    } finally {
       confirm.disabled = false;
     }
   });
@@ -331,7 +376,9 @@ function homeAddContact(meeting, targets, opener) {
   dialog.append(error, buttons);
   dialog.addEventListener("close", () => {
     dialog.remove();
-    if (opener.isConnected) opener.focus();
+    renderHome(window.agendaData, window.appState);
+    const again = [...document.querySelectorAll("#home [data-key]")].find(node => node.dataset.key === opener.dataset.key);
+    (again || opener).focus?.();
   });
   document.body.append(dialog);
   dialog.showModal();
@@ -385,11 +432,6 @@ function homeRow(meeting, { next, now, supported, id, recording, stale, problem,
       main.append(background);
     }
     if (memoView) actions.append(memoView.button);
-    // Written from the invite alone: the people can be added where the person keeps contacts, if anywhere is connected.
-    if (memo.from_invite && meeting.event_id && contacts?.length && meeting.contact_people?.length) {
-      actions.append(homeButton(t("home.add_contact"), "ql", `${key}|contact`,
-        event => homeAddContact(meeting, contacts, event.currentTarget)));
-    }
   } else if (memo.state === "preparing") {
     const status = document.createElement("p");
     status.className = "state";
@@ -421,6 +463,12 @@ function homeRow(meeting, { next, now, supported, id, recording, stale, problem,
     }
   }
 
+  // Written from the invite alone (or a confirmed destination failed): the people can be added where the person keeps
+  // contacts, only when somewhere is connected.
+  if ((memo.from_invite && memo.state === "ready" || homeContactFailed.has(meeting.event_id)) && meeting.event_id
+      && contacts?.length && meeting.contact_people?.length) {
+    actions.append(homeButton(t("home.add_contact"), "ql", `${key}|contact`, event => homeAddContact(meeting, event.currentTarget)));
+  }
   if (next && homeSafeLink(meeting.link)) {
     actions.append(Object.assign(externalLink(t("home.call_link"), meeting.link), { className: "ql" }));
   }
@@ -478,7 +526,8 @@ function renderHome(agenda, state, now = Date.now()) {
   const stale = Boolean(agenda && window.agendaFailed);
   const problem = homeProblem(state, agenda, now);
   const signature = JSON.stringify([uiLanguage, new Date(now).toDateString(), Boolean(agenda), failed, agenda?.calendar_state,
-    stale && window.agendaLoadedAt, problem, meetings, unscheduled, agenda?.skip_recording_supported, [...homeErrors], recording, agenda?.failed_days]);
+    stale && window.agendaLoadedAt, problem, meetings, unscheduled, agenda?.skip_recording_supported, [...homeErrors], recording, agenda?.failed_days,
+    agenda?.contact_targets, [...homeContactFailed]]);
   if (signature === homeSignature) {
     // Same rows: only the time left changes, in place, so focus, scroll and an open memo stay.
     const soon = home.querySelector(".soon");

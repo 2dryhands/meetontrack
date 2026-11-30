@@ -88,11 +88,13 @@ def search_words(meeting: dict) -> dict:
 
 
 def folder_sources(hits: list[dict], words: dict, limit: int = 4) -> list[dict]:
-    """Context folder hits that name a participant or the company; any hit when the event has neither."""
+    """Context folder hits that name a participant, their e-mail or the company; any hit when the event has none."""
     from call_plan import _normal  # call_plan imports this module
     strong = [w for name in words["names"] for w in _normal(name).split() if len(w) >= 3]
     strong += [_normal(words["company"])] if words["company"] else []
+    emails = words.get("emails") or []
     kept = [hit for hit in hits if not strong
+            or any(e in str(hit.get("text") or "").casefold() for e in emails)
             or any(f" {w} " in f" {_normal(str(hit.get('text') or ''))} " for w in strong)]
     return [{"kind": "folder", "label": f"{hit.get('path')}:{hit.get('line')}"[:200],
              "text": str(hit.get("text") or "")[:1200]} for hit in kept[:limit]]
@@ -300,9 +302,9 @@ class MemoWriter:
         try:
             gathered = [{**source, "id": f"S{n}"} for n, source in enumerate(self.gather(meeting), 1)]
             language = str(self.language())
-            # Nothing in the sources: the invite itself is the one source (MEETONTRACK-213).
+            # The invite itself is always a source; with nothing else found it is the only one (MEETONTRACK-213).
             invite = not gathered
-            sources = gathered or [{**invite_source(meeting, language), "id": "S1"}]
+            sources = gathered + [{**invite_source(meeting, language), "id": f"S{len(gathered) + 1}"}]
             signature = source_signature(sources, language)
         except Exception:
             if recheck:  # the memo stays as it is: a recheck gathers once and never forces a run

@@ -295,6 +295,10 @@ class SourceTests(unittest.TestCase):
         # An event with neither a name nor a company keeps every hit, up to the limit.
         loose = {**WORDS, "names": [], "company": ""}
         self.assertEqual(len(folder_sources(hits * 3, loose)), 4)
+        # A contact card added from the invite (MEETONTRACK-213) names the person by e-mail only.
+        card = {"path": "/kb/contacts/anna.md", "line": 3, "text": "- <Anna@Example-LLC.com>"}
+        self.assertEqual([s["label"] for s in folder_sources([*hits, card], WORDS)],
+                         ["/f/a.md:3", "/f/c.md:1", "/kb/contacts/anna.md:3"])
 
     def test_folder_names_match_whole_words(self):
         words = {**WORDS, "names": ["Anna Petrova", "Max Li"]}
@@ -428,7 +432,7 @@ class MemoSourcesTests(unittest.TestCase):
             {"kind": "calendar", "label": "Prep 2026-11-25", "text": "Just before"},
             {"kind": "report", "label": "Pilot review Example 2026-11-20", "text": "Agreed the scope"}])
         self.assertEqual(google.queries, [("calendar", "anna@example-llc.com")])
-        self.assertEqual(self.searches, ["Anna Petrova example-llc pilot example"])
+        self.assertEqual(self.searches, ["Anna Petrova anna@example-llc.com example-llc pilot example"])
 
     def test_calendar_is_not_read_for_another_account(self):
         google = FakeGoogle([{"title": "Intro call", "date": "2026-11-01", "excerpt": "x"}], account="b@example.com")
@@ -630,6 +634,15 @@ class LoopTests(unittest.TestCase):
         self.tick(NOW + timedelta(hours=3, minutes=1), busy=iter([False, True]).__next__)  # recheck not gathered
         self.assertEqual(self.gather.count, 3)
         self.assertFalse(self.writer.events["ev1"]["rechecked"])
+
+    def test_invite_stays_a_source_next_to_what_the_sources_found(self):
+        """MEETONTRACK-213: after Add contact the new card or CRM record is found, and the invite is still there."""
+        self.tick(NOW)
+        sources = json.loads(self.ai.calls[0][1].rpartition("Sources: ")[2])
+        self.assertEqual([(s["id"], s["kind"]) for s in sources], [("S1", "crm"), ("S2", "report"), ("S3", "invite")])
+        e = self.writer.events["ev1"]
+        self.assertFalse(e["digest"].get("from_invite"))
+        self.assertNotIn("## Not known yet", e["plan"]["memo_markdown"])
 
     def test_no_sources_writes_the_memo_from_the_invite(self):
         """MEETONTRACK-213: nothing in the sources is never "nothing found": the AI writes from the invite alone."""

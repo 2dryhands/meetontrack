@@ -15,11 +15,11 @@ GUEST = {"name": "Guest Person", "email": "guest@gmail.com", "company": "", "dom
 
 class TargetTests(unittest.TestCase):
     def test_action_only_where_something_is_connected(self):
-        folder = [{"id": "f1", "name": "kb", "path": "/kb"}]
-        self.assertEqual(targets(True, []), ["crm"])
-        self.assertEqual(targets(False, folder), ["folder"])
-        self.assertEqual(targets(True, folder), ["crm", "folder"])
-        self.assertEqual(targets(False, []), [])
+        crm, folder = {"kind": "crm", "label": "crm.example.org"}, {"kind": "folder", "path": "/kb"}
+        self.assertEqual(targets("crm.example.org", None), [crm])
+        self.assertEqual(targets(None, "/kb"), [folder])
+        self.assertEqual(targets("crm.example.org", "/kb"), [crm, folder])
+        self.assertEqual(targets(None, None), [])
 
 
 class FolderTests(unittest.TestCase):
@@ -28,10 +28,10 @@ class FolderTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
 
-    def make(self, *paths):
+    def make(self, *paths, text="# Card\n- someone@example.org\n"):
         for path in paths:
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
-            (self.root / path).write_text("# Card\n- someone@example.org\n", encoding="utf-8")
+            (self.root / path).write_text(text, encoding="utf-8")
 
     def test_per_company_directory_with_a_profile_is_mirrored(self):
         self.make("sales/clients/acme/profile.md", "sales/clients/acme/notes.md", "sales/clients/globex/profile.md",
@@ -44,6 +44,16 @@ class FolderTests(unittest.TestCase):
         self.assertIn("# example-llc", card)
         self.assertIn("- Anna Petrova <anna@example-llc.com>", card)
         self.assertIn("- Boris Ivanov <boris@example-llc.com>", card)
+
+    def test_an_entry_named_like_a_collection_is_still_an_entry(self):
+        """clients/acme-company/profile.md: clients/ is the collection, acme-company/ one entry in it."""
+        self.make("clients/acme-company/profile.md")
+        shape = layout(self.root)
+        self.assertEqual(shape, {"base": ("clients",), "per": "dir", "name": "profile.md", "key": "company"})
+        self.assertEqual(write_cards(self.root, shape, [ANNA], "T", "2026-12-01"), ["clients/example-llc/profile.md"])
+        self.make("crm/contacts/jane-roe.md")  # the nearest collection wins: crm/contacts/, one file per person
+        (self.root / "clients").rename(self.root / "archive")
+        self.assertEqual(layout(self.root), {"base": ("crm", "contacts"), "per": "file", "name": "", "key": "person"})
 
     def test_one_file_per_person_is_mirrored(self):
         self.make("Contacts/jane-roe.md", "Contacts/john-doe.md")
@@ -58,21 +68,35 @@ class FolderTests(unittest.TestCase):
     def test_no_pattern_falls_back_to_a_contacts_folder(self):
         self.make("notes/2026-11.md")
         self.assertIsNone(layout(self.root))
-        root, shape = pick_folder([str(self.root)])
-        self.assertEqual((root, shape), (self.root, FALLBACK))
-        self.assertEqual(write_cards(root, shape, [ANNA], "Pilot review", "2026-12-01"), ["contacts/anna-petrova.md"])
+        self.assertEqual(pick_folder([str(self.root)]), str(self.root))
+        self.assertEqual(write_cards(self.root, FALLBACK, [ANNA], "Pilot review", "2026-12-01"), ["contacts/anna-petrova.md"])
 
-    def test_existing_card_gets_only_new_people_and_is_never_overwritten(self):
-        self.make("clients/example-llc/profile.md")
-        path = self.root / "clients/example-llc/profile.md"
-        path.write_text("# Example LLC\nOwn notes.\n- anna@example-llc.com\n", encoding="utf-8")
+    def test_cards_are_keyed_by_email_and_domain(self):
+        # The company's card is found by its e-mail domain, whatever its file is called; only new people are added.
+        self.make("clients/example/profile.md", text="# Example LLC\nOwn notes.\n- anna@example-llc.com\n")
+        path = self.root / "clients/example/profile.md"
         shape = layout(self.root)
-        self.assertEqual(write_cards(self.root, shape, [ANNA, BORIS], "T", "2026-12-01"), [str(Path("clients/example-llc/profile.md"))])
+        self.assertEqual(write_cards(self.root, shape, [ANNA, BORIS], "T", "2026-12-01"), ["clients/example/profile.md"])
         text = path.read_text(encoding="utf-8")
         self.assertTrue(text.startswith("# Example LLC\nOwn notes.\n"))
         self.assertIn("Boris Ivanov <boris@example-llc.com>", text)
         self.assertEqual(text.count("anna@example-llc.com"), 1)
         self.assertEqual(write_cards(self.root, shape, [ANNA, BORIS], "T", "2026-12-01"), [])
+        # A person already on a card under another name is not written again.
+        self.make("contacts/a-petrova.md", text="# A. Petrova\n- <anna@example-llc.com>\n")
+        self.assertEqual(write_cards(self.root, FALLBACK, [ANNA], "T", "2026-12-01"), [])
+
+    def test_a_taken_name_gets_its_own_card_not_someone_elses(self):
+        self.make("contacts/anna-petrova.md", text="# Anna Petrova\n- <anna.petrova@other.example>\n")
+        self.make("clients/example-llc/profile.md", text="# Example LLC\n- <info@example-llc.org>\n")
+        self.assertEqual(write_cards(self.root, FALLBACK, [ANNA], "T", "2026-12-01"), ["contacts/anna-petrova-2.md"])
+        self.assertNotIn("anna@example-llc.com", (self.root / "contacts/anna-petrova.md").read_text(encoding="utf-8"))
+        shape = {"base": ("clients",), "per": "dir", "name": "profile.md", "key": "company"}
+        self.assertEqual(write_cards(self.root, shape, [ANNA], "T", "2026-12-01"), ["clients/example-llc-2/profile.md"])
+        # joanna@example-llc.com is not anna@example-llc.com.
+        self.make("contacts/joanna.md", text="- <joanna@example-llc.com>\n")
+        (self.root / "contacts/anna-petrova-2.md").unlink()
+        self.assertEqual(write_cards(self.root, FALLBACK, [ANNA], "T", "2026-12-01"), ["contacts/anna-petrova-2.md"])
 
     def test_a_name_never_leaves_the_folder(self):
         written = write_cards(self.root, FALLBACK, [{**ANNA, "name": "../../escape"}], "T", "2026-12-01")
@@ -83,7 +107,7 @@ class FolderTests(unittest.TestCase):
         plain.mkdir()
         (kb / "people").mkdir(parents=True)
         (kb / "people" / "jane-roe.md").write_text("x", encoding="utf-8")
-        self.assertEqual(pick_folder([str(plain), str(kb)])[0], kb)
+        self.assertEqual(pick_folder([str(plain), str(kb)]), str(kb))
         self.assertIsNone(pick_folder([str(self.root / "missing")]))
 
 
@@ -126,31 +150,71 @@ class CrmTests(unittest.TestCase):
 
 
 class ServerTests(unittest.TestCase):
-    def test_adds_only_the_invites_people_then_writes_the_memo_again(self):
+    MEETING = {"event_id": "ev1", "title": "Pilot review", "start": "2026-12-01T10:00:00+01:00", "external": True,
+               "attendees": [{"email": "me@example.org", "self": True}, {"email": "anna@example-llc.com"}]}
+
+    def setUp(self):
         import server
         from local_context import LocalContext
-        meeting = {"event_id": "ev1", "title": "Pilot review", "start": "2026-12-01T10:00:00+01:00",
-                   "attendees": [{"email": "me@example.org", "self": True}, {"email": "anna@example-llc.com"}]}
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            (root / "kb").mkdir()
-            folders = LocalContext(root / "folders.json")
-            folders.add(str(root / "kb"))
-            plans, memos = MagicMock(), MagicMock()
-            plans.agenda.return_value = {"meetings": [meeting]}
-            with patch.multiple(server, PLANS=plans, MEMOS=memos, LOCAL_CONTEXT=folders,
-                                              crm_connected=lambda: False, memo_language=lambda: "en"):
-                result = server.add_contacts({"event_id": "ev1", "people": [
-                    {"email": "Anna@Example-LLC.com", "name": " Anna  Petrova "},
-                    {"email": "intruder@example.net", "name": "Not invited"}]})
-                self.assertEqual(result, {"folder": {"written": ["contacts/anna-petrova.md"]}})
-                self.assertNotIn("Not invited", (root / "kb/contacts/anna-petrova.md").read_text(encoding="utf-8"))
-                memos.rebuild.assert_called_once()
-                with self.assertRaises(ValueError):
-                    server.add_contacts({"event_id": "ev1", "people": [{"email": "intruder@example.net"}]})
-                folders.remove(folders.snapshot()[0]["id"])
-                with self.assertRaises(ValueError):  # nowhere connected: no action
-                    server.add_contacts({"event_id": "ev1", "people": [{"email": "anna@example-llc.com"}]})
+        self.server = server
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        (self.root / "kb").mkdir()
+        self.folders = LocalContext(self.root / "folders.json")
+        self.folders.add(str(self.root / "kb"))
+        self.plans, self.memos, self.crm = MagicMock(), MagicMock(), MagicMock()
+        self.plans.agenda.return_value = {"meetings": [self.MEETING]}
+        self.label = None
+        server._CONTACT_FOLDER[:] = [0.0, "", None]
+        patcher = patch.multiple(server, PLANS=self.plans, MEMOS=self.memos, LOCAL_CONTEXT=self.folders,
+                                 crm_label=lambda: self.label, twenty_reader=lambda: self.crm,
+                                 memo_language=lambda: "en")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.folder = {"kind": "folder", "path": str(self.root / "kb")}
+
+    def add(self, destinations, **extra):
+        return self.server.add_contacts({"event_id": "ev1", "destinations": destinations, "people": [
+            {"email": "Anna@Example-LLC.com", "name": " Anna  Petrova "},
+            {"email": "intruder@example.net", "name": "Not invited"}], **extra})
+
+    def test_adds_only_the_invites_people_then_writes_the_memo_again(self):
+        self.assertEqual(self.add([self.folder]), {"results": {"folder": {"written": ["contacts/anna-petrova.md"]}}})
+        self.assertNotIn("Not invited", (self.root / "kb/contacts/anna-petrova.md").read_text(encoding="utf-8"))
+        self.memos.rebuild.assert_called_once()
+        with self.assertRaises(ValueError):
+            self.server.add_contacts({"event_id": "ev1", "destinations": [self.folder],
+                                      "people": [{"email": "intruder@example.net"}]})
+
+    def test_writes_only_to_the_confirmed_destinations(self):
+        self.label = "crm.example.org"
+        crm = {"kind": "crm", "label": "crm.example.org"}
+        # The CRM got connected after the dialog showed only the folder: nothing is written, the dialog asks again.
+        with self.assertRaises(self.server.DestinationsChanged):
+            self.add([self.folder])
+        with self.assertRaises(self.server.DestinationsChanged):  # another folder than the one shown
+            self.add([crm, {"kind": "folder", "path": "/elsewhere"}])
+        self.assertFalse((self.root / "kb/contacts").exists())
+        self.crm.create.assert_not_called()
+        # Both confirmed; the CRM fails, the folder works: each result says so and the memo is written again.
+        self.crm.people_by_email.side_effect = twenty_crm.TwentyError("unreachable")
+        results = self.add([crm, self.folder])["results"]
+        self.assertEqual(results, {"crm": {"error": "unreachable"}, "folder": {"written": ["contacts/anna-petrova.md"]}})
+        self.memos.rebuild.assert_called_once()
+        # A retry of the CRM alone does not touch the folder again.
+        self.crm.people_by_email.side_effect = None
+        self.crm.people_by_email.return_value = []
+        self.crm.companies_by_domain.return_value = [{"id": "c1"}]
+        (self.root / "kb/contacts/anna-petrova.md").unlink()
+        self.assertEqual(self.add([crm, self.folder], only=["crm"])["results"],
+                         {"crm": {"created": ["anna@example-llc.com"], "existing": []}})
+        self.assertFalse((self.root / "kb/contacts/anna-petrova.md").exists())
+
+    def test_nowhere_connected_is_no_action(self):
+        self.folders.remove(self.folders.snapshot()[0]["id"])
+        with self.assertRaises(self.server.DestinationsChanged):
+            self.add([])
 
 
 if __name__ == "__main__":
