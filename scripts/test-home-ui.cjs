@@ -361,7 +361,8 @@ const checks = {
     assert.match((await dialog.locator('.contact-destinations li').allInnerTexts())[1], /\/Users\/example\/notes/);
     // The CRM worked, the folder failed: both stay listed with their outcome.
     page.api.responses['/api/contacts'] = { status: 200, json: { ok: true, memo_refresh: 'started', results: {
-      crm: { created: ['nina@example.org'], existing: [] }, folder: { error: 'folder_unavailable' } } } };
+      crm: { created: ['nina@example.org'], existing: [], people: { 'nina@example.org': 'added' } },
+      folder: { error: 'folder_unavailable', people: { 'nina@example.org': 'failed' } } } } };
     await dialog.locator('button.primary-button').click();
     await dialog.locator('.contact-failed').waitFor();
     assert.deepEqual(lastPost(), { event_id: 'evt-invite', people: [{ email: 'nina@example.org', name: 'Nina Example' }],
@@ -372,7 +373,7 @@ const checks = {
       ? 'Добавилось не везде. Повторить можно только там, где не получилось.' : 'Not added everywhere. You can retry only where it failed.');
     assert.equal(await dialog.locator('button.primary-button').innerText(), lang === 'ru' ? 'Повторить' : 'Retry');
     // Closed with the folder still missing: Add contact stays, also once the memo is no longer the invite's.
-    await dialog.locator('button.quiet-button').click();
+    await dialog.locator('button.quiet-button').first().click();
     agenda.meetings[0].memo = { ...agenda.meetings[0].memo, from_invite: false };
     await page.evaluate(() => refreshAgenda());
     assert.deepEqual(await actions(), [add, join]);
@@ -384,11 +385,26 @@ const checks = {
     await page.evaluate(() => refreshAgenda());
     await row.locator('.actions button', { hasText: add }).click();
     assert.equal(await dialog.locator('button.primary-button').innerText(), lang === 'ru' ? 'Повторить' : 'Retry');
-    page.api.responses['/api/contacts'] = { status: 200, json: { ok: true, memo_refresh: 'started', results: {
-      folder: { written: ['contacts/nina.md'] } } } };
+    // Nothing written (the card was refused) is not success: the folder stays failed.
+    page.api.responses['/api/contacts'] = { status: 200, json: { ok: true, memo_refresh: 'skipped', results: {
+      folder: { written: [], people: { 'nina@example.org': 'skipped' } } } } };
     await dialog.locator('button.primary-button').click();
-    await dialog.waitFor({ state: 'detached' });
+    await dialog.locator('.contact-failed').waitFor();
     assert.deepEqual(lastPost().only, [wire(notes)], 'the retry writes only where the invitee is missing');
+    // Added now, but the memo could not be written again: the contacts are done, the memo has its own retry.
+    page.api.responses['/api/contacts'] = { status: 200, json: { ok: true, memo_refresh: 'failed', results: {
+      folder: { written: ['contacts/nina.md'], people: { 'nina@example.org': 'added' } } } } };
+    await dialog.locator('button.primary-button').click();
+    const memoRetry = dialog.locator('button', { hasText: lang === 'ru' ? 'Написать памятку заново' : 'Write the memo again' });
+    await memoRetry.waitFor();
+    assert.equal(await dialog.locator('.contact-failed').count(), 0, 'the contacts stay done');
+    assert.equal(await dialog.locator('button.primary-button').isVisible(), false, 'nothing left to add');
+    assert.match(await dialog.locator('[role="alert"]').innerText(), /памятку не удалось|memo could not be written/);
+    const contactPosts = page.api.posts.filter(post => post.path === '/api/contacts').length;
+    await memoRetry.click();
+    await dialog.waitFor({ state: 'detached' });
+    assert.deepEqual(page.api.posts.filter(post => post.path === '/api/memo/rebuild').at(-1).body, { event_id: 'evt-invite' });
+    assert.equal(page.api.posts.filter(post => post.path === '/api/contacts').length, contactPosts, 'memo-only retry');
     await page.waitForFunction(add => ![...document.querySelectorAll('#home .row.next .actions button')]
       .some(node => node.textContent === add), add);
     assert.deepEqual(await actions(), [join], 'every invitee in every destination: Add contact gone with the invite memo');

@@ -42,11 +42,22 @@ def destination_key(item: object) -> tuple[str, str]:
     return str(item.get("kind") or ""), str(item.get("id") if item.get("kind") == "crm" else item.get("path") or "")
 
 
+def canonical(root: Path) -> bool:
+    """The connected folder is still the directory it was saved as (saved resolved): not replaced by a symlink, at
+    itself or at any parent, so nothing follows a link to wherever it now points."""
+    try:
+        return root.is_absolute() and root.resolve(strict=True) == root and root.is_dir()
+    except OSError:
+        return False
+
+
 def layout(root: Path) -> dict | None:
     """How the folder already keeps contact cards: under `base` (a collection directory such as clients/ or
     contacts/, or the folder itself when it is named so), one Markdown file per entry (`per` "file", extension `ext`)
     or one directory per entry holding the file `name` (`per` "dir"), keyed by person or company. None when the
     folder holds no such cards (or none were seen within the entry and time budget)."""
+    if not canonical(root):
+        return None
     shapes: Counter = Counter()
     seen, started = 0, time.monotonic()
     for directory, dirs, files in os.walk(root, followlinks=False):
@@ -74,7 +85,7 @@ def layout(root: Path) -> dict | None:
 
 def pick_folder(paths: list[str]) -> str | None:
     """The first connected folder that already keeps contacts, else the first one (it gets contacts/)."""
-    roots = [p for p in paths if Path(p).is_dir()]
+    roots = [p for p in paths if canonical(Path(p))]
     return next((p for p in roots if layout(Path(p))), roots[0] if roots else None)
 
 
@@ -127,30 +138,39 @@ def _owns(body: str, key: str) -> bool:
     return any(re.search(r"(?<![\w.-])(?:www\.)?" + domain + r"(?![\w-]|\.\w)", value) for value in IDENTITY.findall(body))
 
 
-def write_cards(root: Path, shape: dict, people: list[dict], title: str, date: str, language: str = "en") -> list[str]:
+def write_cards(root: Path, shape: dict, people: list[dict], title: str, date: str, language: str = "en",
+                outcomes: dict | None = None) -> list[str]:
     """One card per person keyed by e-mail (or per company keyed by e-mail domain when the folder keys by company).
     The card that is already that key's gets only the people it does not name yet; a new card never lands in
-    someone else's file (a taken name gets -2, -3...). Returns the paths written, relative to the folder."""
+    someone else's file (a taken name gets -2, -3...). Returns the paths written, relative to the folder; `outcomes`
+    gets each e-mail's "added", "present" (already on its card) or "skipped" (refused, nothing written). A folder that
+    is no longer the saved directory raises OSError and nothing is written."""
+    outcomes = {} if outcomes is None else outcomes
+    if not canonical(root):
+        raise OSError("folder_moved")
     text = CARD_TEXT.get(language, CARD_TEXT["en"])
     groups: dict[str, list[dict]] = {}
     for person in people:
         by_company = shape["key"] == "company" and person.get("domain")
         groups.setdefault("@" + person["domain"] if by_company else person["email"], []).append(person)
-    root = root.resolve()
     cards = {path: _read(path) for path in _cards(root, shape)}
     written = []
     for key, members in groups.items():
         lines = [f"- {p['name']} <{p['email']}>" if p["name"] else f"- <{p['email']}>" for p in members]
         own = next((path for path, body in cards.items() if _owns(body, key)), None)
         if own is not None:
-            new = [line for line, p in zip(lines, members) if not re.search(_address(p["email"]), cards[own])]
+            fresh = [(line, p) for line, p in zip(lines, members) if not re.search(_address(p["email"]), cards[own])]
+            outcomes.update({p["email"]: "present" for p in members})
+            new = [line for line, _ in fresh]
             if not new:
                 continue
             if not inside(root, own):  # checked again right before the write
+                outcomes.update({p["email"]: "skipped" for _, p in fresh})
                 continue
             with own.open("a", encoding="utf-8") as file:
                 file.write("\n" + "\n".join(new) + "\n")
             cards[own] += "\n".join(new).casefold()
+            outcomes.update({p["email"]: "added" for _, p in fresh})
             written.append(str(own.relative_to(root)))
             continue
         company = key.startswith("@")
@@ -163,11 +183,13 @@ def write_cards(root: Path, shape: dict, people: list[dict], title: str, date: s
             if not os.path.lexists(path) and not (shape["per"] == "dir" and os.path.lexists(path.parent)):
                 break
         else:
+            outcomes.update({p["email"]: "skipped" for p in members})
             continue
         # The deepest part that exists already must be inside: mkdir never creates through a symlinked ancestor.
         existing = next(parent for parent in path.parents if os.path.lexists(parent))
         if not inside(root, existing) or not inside(root, path):
             continue
+        outcomes.update({p["email"]: "skipped" for p in members})  # until the card is written
         body = [f"# {heading}", ""]
         if company:
             body += [f"{text['company']}: {members[0]['company']} ({members[0]['domain']})", "", f"## {text['people']}", ""]
@@ -180,5 +202,6 @@ def write_cards(root: Path, shape: dict, people: list[dict], title: str, date: s
         with path.open("x", encoding="utf-8") as file:  # never over a card created meanwhile
             file.write("\n".join(body))
         cards[path] = "\n".join(body).casefold()
+        outcomes.update({p["email"]: "added" for p in members})
         written.append(str(path.relative_to(root)))
     return written

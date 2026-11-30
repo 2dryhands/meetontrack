@@ -294,7 +294,8 @@ const homeMarks = (memoView, line) => {
 // (409) when what is connected changed meanwhile, then the dialog shows the new ones and asks again. What is done is
 // kept per invitee and destination: a retry writes only where someone is still missing, a destination no longer
 // connected drops out, and Add contact stays on the row while an invitee is missing from a connected destination,
-// also once the memo was written again.
+// also once the memo was written again. Each destination answers per e-mail; only "added" and "present" (already
+// there) count as done. A memo that could not be written again offers its own retry, the contacts stay done.
 const homeContactDone = new Map(); // event id -> Set of "destination key|e-mail" written
 const homeContactFailed = new Map(); // event id -> Set of destination keys whose last write failed
 const homeContactKey = target => `${target.kind}|${target.kind === "crm" ? target.id || "" : target.path || ""}`;
@@ -344,6 +345,23 @@ function homeAddContact(meeting, opener) {
   const error = textNode("p", "", "");
   error.setAttribute("role", "alert");
   const buttons = textNode("div", "meeting-boundary-actions", "");
+  const memoRetry = textNode("button", "quiet-button", t("home.retry_memo"));
+  memoRetry.type = "button";
+  memoRetry.hidden = true;
+  memoRetry.addEventListener("click", async () => {
+    memoRetry.disabled = true;
+    try {
+      await post("/api/memo/rebuild", { event_id: event });
+      memoRetry.hidden = true;
+      error.textContent = "";
+      await refreshAgenda();
+      if (!homeContactMissing(meeting, targets).length) dialog.close();
+    } catch {
+      error.textContent = t("home.memo_refresh_failed");
+    } finally {
+      memoRetry.disabled = false;
+    }
+  });
   const cancel = textNode("button", "quiet-button", t("meeting.cancel"));
   const confirm = textNode("button", "primary-button", t(done.size ? "home.add_contact_retry" : "home.add_contact_confirm"));
   cancel.type = confirm.type = "button";
@@ -356,26 +374,29 @@ function homeAddContact(meeting, opener) {
     confirm.disabled = true;
     error.textContent = "";
     try {
-      const { results } = await post("/api/contacts", { event_id: event,
+      const { results, memo_refresh: refresh } = await post("/api/contacts", { event_id: event,
         people: chosen.map(row => ({ email: row.email, name: row.name.value.trim() })),
         destinations: targets.map(homeContactWire), only: where.map(homeContactWire) });
       const failed = homeContactFailed.get(event) || new Set();
       for (const target of where) {
-        const result = (results || {})[target.kind];
+        const outcome = (results || {})[target.kind]?.people || {};
         const key = homeContactKey(target);
-        if (result && !result.error) {
-          chosen.forEach(row => done.add(`${key}|${row.email}`));
-          failed.delete(key);
-        } else failed.add(key);
+        chosen.forEach(row => ["added", "present"].includes(outcome[row.email]) && done.add(`${key}|${row.email}`));
+        if (chosen.every(row => done.has(`${key}|${row.email}`))) failed.delete(key);
+        else failed.add(key);
       }
       if (failed.size) homeContactFailed.set(event, failed);
       else homeContactFailed.delete(event);
       showTargets();
-      if (!failed.size && !homeContactMissing(meeting, targets).some(item => chosen.some(row => row.email === item.email))) {
+      const missing = failed.size || homeContactMissing(meeting, targets).some(item => chosen.some(row => row.email === item.email));
+      memoRetry.hidden = refresh !== "failed";
+      if (!missing && refresh !== "failed") {
         dialog.close();
       } else {
-        error.textContent = t("home.add_contact_partial");
+        error.textContent = [missing ? t("home.add_contact_partial") : "",
+          refresh === "failed" ? t("home.memo_refresh_failed") : ""].filter(Boolean).join(" ");
         confirm.textContent = t("home.add_contact_retry");
+        confirm.hidden = !missing;
       }
       await refreshAgenda();
     } catch (failure) {
@@ -389,7 +410,7 @@ function homeAddContact(meeting, opener) {
       confirm.disabled = false;
     }
   });
-  buttons.append(cancel, confirm);
+  buttons.append(cancel, memoRetry, confirm);
   dialog.append(error, buttons);
   dialog.addEventListener("close", () => {
     dialog.remove();

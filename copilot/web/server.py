@@ -2826,8 +2826,9 @@ def add_contacts(payload: dict) -> dict:
     person confirmed in the dialog (the CRM by its workspace URL, a folder by its path), only to those, and only while
     exactly those are still connected; `only` retries some of them. The CRM client checked against the confirmed
     workspace is the one that writes. The memo is then written again with the new records as sources; a failure of
-    that refresh is reported apart from the writes. Only the invite's own e-mails are accepted; the names are the
-    ones the person confirmed."""
+    that refresh is reported apart from the writes. Each destination reports every e-mail as "added", "present"
+    (already there), "skipped" or "failed"; only the first two count as done. Only the invite's own e-mails are
+    accepted; the names are the ones the person confirmed."""
     event_id = payload.get("event_id")
     if not isinstance(event_id, str) or not 0 < len(event_id) <= 1024:
         raise ValueError("Send event_id: the calendar event of the people to add")
@@ -2862,24 +2863,33 @@ def add_contacts(payload: dict) -> dict:
         if not same:  # the key or the workspace changed after the dialog was shown
             raise DestinationsChanged("destinations_changed")
     result: dict[str, dict] = {}
+    failed = {email: "failed" for email in people}
     if client is not None:
         try:
-            result["crm"] = twenty_crm.add_contacts(client, list(people.values()))
+            done = twenty_crm.add_contacts(client, list(people.values()))
+            states = {**failed, **{e: "skipped" for e in done.get("skipped", [])}, **{e: "added" for e in done["created"]},
+                      **{e: "present" for e in done["existing"]}}
+            result["crm"] = {**done, "people": states}
         except twenty_crm.TwentyError as error:
-            result["crm"] = {"error": str(error)}
+            result["crm"] = {"error": str(error), "people": failed}
         TWENTY_CONTEXT.reset()  # a created company changes the cached name lists
     for kind, path in chosen:
         if kind != "folder":
             continue
-        root = Path(path)
+        # The CRM calls took a while: the folder must still be the connected one, as it was confirmed.
+        if contact_folder(wait=True) != path:
+            result["folder"] = {"error": "destinations_changed", "people": failed}
+            continue
+        root, outcomes = Path(path), {}
         try:
-            result["folder"] = {"written": contact_cards.write_cards(
+            written = contact_cards.write_cards(
                 root, contact_cards.layout(root) or contact_cards.FALLBACK, list(people.values()),
-                str(meeting.get("title") or ""), str(meeting.get("start") or "")[:10], memo_language())}
+                str(meeting.get("title") or ""), str(meeting.get("start") or "")[:10], memo_language(), outcomes)
+            result["folder"] = {"written": written, "people": {**failed, **outcomes}}
         except OSError:
-            result["folder"] = {"error": "folder_unavailable"}
+            result["folder"] = {"error": "folder_unavailable", "people": failed}
     refresh = "skipped"
-    if any("error" not in value for value in result.values()):
+    if any(state in ("added", "present") for value in result.values() for state in value["people"].values()):
         try:
             MEMOS.rebuild(event_id, PLANS.agenda())
             refresh = "started"

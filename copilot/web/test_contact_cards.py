@@ -129,6 +129,23 @@ class FolderTests(unittest.TestCase):
         jane = {"name": "Jane Roe", "email": "jane@example.org", "company": "example", "domain": "example.org"}
         self.assertEqual(write_cards(self.root, shape, [jane], "T", "2026-12-01"), [])  # found under .markdown
 
+    def test_connected_folder_replaced_by_a_symlink_is_refused(self):
+        saved, target = self.root / "kb", self.root / "elsewhere"
+        (target / "contacts").mkdir(parents=True)
+        (target / "contacts" / "jane.md").write_text("# Jane\n", encoding="utf-8")
+        saved.symlink_to(target, target_is_directory=True)  # the saved folder itself is now a link
+        nested = self.root / "link" / "kb"
+        (self.root / "link").symlink_to(self.root / "real", target_is_directory=True)
+        (self.root / "real" / "kb").mkdir(parents=True)  # an ancestor of the saved folder is a link
+        for folder in (saved, nested):
+            with self.subTest(str(folder)):
+                self.assertIsNone(layout(folder))
+                self.assertIsNone(pick_folder([str(folder)]))
+                with self.assertRaises(OSError):
+                    write_cards(folder, FALLBACK, [ANNA], "T", "2026-12-01")
+        self.assertEqual(sorted(p.name for p in (target / "contacts").iterdir()), ["jane.md"])
+        self.assertEqual(list((self.root / "real" / "kb").iterdir()), [])
+
     def test_symlinked_parents_are_never_followed(self):
         outside = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
@@ -166,7 +183,7 @@ class CrmTests(unittest.TestCase):
         other = {**ANNA, "name": "Carl", "email": "carl@example-llc.com"}
         result = twenty_crm.add_contacts(client, [ANNA, BORIS, other, GUEST, {"name": "x", "email": "not-mail"}])
         self.assertEqual(result, {"created": ["anna@example-llc.com", "carl@example-llc.com", "guest@gmail.com"],
-                                  "existing": ["boris@example-llc.com"]})
+                                  "existing": ["boris@example-llc.com"], "skipped": ["not-mail"], "failed": []})
         self.assertEqual([c.args[0] for c in client.people_by_email.call_args_list],
                          ["anna@example-llc.com", "boris@example-llc.com", "carl@example-llc.com", "guest@gmail.com"])
         client.companies_by_domain.assert_called_once_with("example-llc.com")  # never a public mailbox domain
@@ -177,6 +194,15 @@ class CrmTests(unittest.TestCase):
                                                "emails": {"primaryEmail": "anna@example-llc.com"}, "companyId": "c1"}))
         self.assertEqual(calls[2][1]["companyId"], "c1")
         self.assertNotIn("companyId", calls[3][1])
+
+    def test_one_refused_person_fails_alone(self):
+        client = MagicMock()
+        client.people_by_email.return_value = []
+        client.companies_by_domain.return_value = [{"id": "c9"}]
+        client.create.side_effect = [twenty_crm.TwentyError("refused"), "p2"]
+        self.assertEqual(twenty_crm.add_contacts(client, [ANNA, BORIS]),
+                         {"created": ["boris@example-llc.com"], "existing": [], "skipped": [],
+                          "failed": ["anna@example-llc.com"]})
 
     def test_existing_company_is_linked_not_created(self):
         client = MagicMock()
@@ -229,8 +255,8 @@ class ServerTests(unittest.TestCase):
             {"email": "intruder@example.net", "name": "Not invited"}], **extra})
 
     def test_adds_only_the_invites_people_then_writes_the_memo_again(self):
-        self.assertEqual(self.add([self.folder]), {"results": {"folder": {"written": ["contacts/anna-petrova.md"]}},
-                                                   "memo_refresh": "started"})
+        self.assertEqual(self.add([self.folder]), {"results": {"folder": {
+            "written": ["contacts/anna-petrova.md"], "people": {"anna@example-llc.com": "added"}}}, "memo_refresh": "started"})
         self.assertNotIn("Not invited", (self.root / "kb/contacts/anna-petrova.md").read_text(encoding="utf-8"))
         self.memos.rebuild.assert_called_once()
         with self.assertRaises(ValueError):
@@ -241,7 +267,12 @@ class ServerTests(unittest.TestCase):
         self.memos.rebuild.side_effect = OSError("disk")
         result = self.add([self.folder])
         self.assertEqual((result["results"], result["memo_refresh"]),
-                         ({"folder": {"written": ["contacts/anna-petrova.md"]}}, "failed"))
+                         ({"folder": {"written": ["contacts/anna-petrova.md"], "people": {"anna@example-llc.com": "added"}}},
+                          "failed"))
+
+    def test_a_card_already_there_is_present_and_nothing_written_is_not_added(self):
+        self.add([self.folder])
+        self.assertEqual(self.add([self.folder])["results"]["folder"], {"written": [], "people": {"anna@example-llc.com": "present"}})
 
     def test_writes_only_to_the_confirmed_destinations(self):
         self.workspace = self.WORKSPACE
@@ -257,7 +288,8 @@ class ServerTests(unittest.TestCase):
         # Both confirmed; the CRM fails, the folder works: each result says so and the memo is written again.
         self.crm.people_by_email.side_effect = twenty_crm.TwentyError("unreachable")
         results = self.add([self.crm_target, self.folder])["results"]
-        self.assertEqual(results, {"crm": {"error": "unreachable"}, "folder": {"written": ["contacts/anna-petrova.md"]}})
+        self.assertEqual(results, {"crm": {"error": "unreachable", "people": {"anna@example-llc.com": "failed"}},
+                                   "folder": {"written": ["contacts/anna-petrova.md"], "people": {"anna@example-llc.com": "added"}}})
         self.memos.rebuild.assert_called_once()
         # A retry of the CRM alone does not touch the folder again.
         self.crm.people_by_email.side_effect = None
@@ -265,8 +297,22 @@ class ServerTests(unittest.TestCase):
         self.crm.companies_by_domain.return_value = [{"id": "c1"}]
         (self.root / "kb/contacts/anna-petrova.md").unlink()
         self.assertEqual(self.add([self.crm_target, self.folder], only=[self.crm_target])["results"],
-                         {"crm": {"created": ["anna@example-llc.com"], "existing": []}})
+                         {"crm": {"created": ["anna@example-llc.com"], "existing": [], "skipped": [], "failed": [],
+                                  "people": {"anna@example-llc.com": "added"}}})
         self.assertFalse((self.root / "kb/contacts/anna-petrova.md").exists())
+
+    def test_a_folder_disconnected_during_the_crm_write_keeps_the_crm_result(self):
+        self.workspace = self.WORKSPACE
+        self.crm.people_by_email.return_value = [{"id": "p0"}]
+
+        def gone(email):  # the folder is disconnected while the CRM is asked
+            self.folders.remove(self.folders.snapshot()[0]["id"])
+            return [{"id": "p0"}]
+        self.crm.people_by_email.side_effect = gone
+        results = self.add([self.crm_target, self.folder])["results"]
+        self.assertEqual(results["crm"]["people"], {"anna@example-llc.com": "present"})
+        self.assertEqual(results["folder"], {"error": "destinations_changed", "people": {"anna@example-llc.com": "failed"}})
+        self.assertFalse((self.root / "kb/contacts").exists())
 
     def test_the_client_that_writes_is_the_confirmed_workspace(self):
         """Settings still name the confirmed workspace, but the client built now points elsewhere: no write."""
