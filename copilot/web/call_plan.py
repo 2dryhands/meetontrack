@@ -357,6 +357,7 @@ class CallPlans:
                     "start": event["start"], "end": event["end"],
                     "title": str(event.get("title") or ""), "link": str(event.get("link") or ""),
                     "attendees": attendees, "external": external,
+                    "description": str(event.get("description") or ""), "organizer": event.get("organizer") or {},
                 }
                 if memo:
                     item["memo"] = memo(dict(item), hits)

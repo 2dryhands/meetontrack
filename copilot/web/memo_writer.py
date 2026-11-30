@@ -88,11 +88,14 @@ def search_words(meeting: dict) -> dict:
 
 
 def folder_sources(hits: list[dict], words: dict, limit: int = 4) -> list[dict]:
-    """Context folder hits that name a participant or the company; any hit when the event has neither."""
+    """Context folder hits that name a participant, their e-mail or the company; any hit when the event has none."""
     from call_plan import _normal  # call_plan imports this module
     strong = [w for name in words["names"] for w in _normal(name).split() if len(w) >= 3]
     strong += [_normal(words["company"])] if words["company"] else []
-    kept = [hit for hit in hits if not strong
+    # An e-mail counts only as a whole address (anna@x.com is not in joanna@x.com).
+    emails = [re.compile(r"(?<![\w.+-])" + re.escape(e.casefold()) + r"(?![\w-]|\.\w)") for e in words.get("emails") or []]
+    kept = [hit for hit in hits if not strong and not emails
+            or any(e.search(str(hit.get("text") or "").casefold()) for e in emails)
             or any(f" {w} " in f" {_normal(str(hit.get('text') or ''))} " for w in strong)]
     return [{"kind": "folder", "label": f"{hit.get('path')}:{hit.get('line')}"[:200],
              "text": str(hit.get("text") or "")[:1200]} for hit in kept[:limit]]
@@ -188,6 +191,8 @@ class MemoWriter:
             key: value for key, value in (events if isinstance(events, dict) else {}).items()
             if isinstance(value, dict) and isinstance(attempts := value.get("attempts", 0), (int, float))
             and 0 <= attempts <= 100}  # also drops NaN, infinity and huge numbers without raising
+        # MEETONTRACK-213: "nothing found" is no longer a final state; such an entry is written again from the invite.
+        self.events = {key: value for key, value in self.events.items() if value.get("state") != "nothing_found"}
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         for entry in self.events.values():
             if entry.get("state") == "preparing":  # cut short by a restart: no trigger left but one retry at most
@@ -264,7 +269,7 @@ class MemoWriter:
                     recheck = False
                 elif not entry or entry.get("rebuild") or retry is not None and retry <= now:
                     recheck = False
-                elif state in ("ready", "nothing_found") and not entry.get("rechecked") and start - now <= self.RECHECK:
+                elif state == "ready" and not entry.get("rechecked") and start - now <= self.RECHECK:
                     recheck = True
                 else:
                     continue
@@ -296,8 +301,11 @@ class MemoWriter:
         if not recheck and not shown:  # an earlier memo stays on screen while a retry runs
             self._update(event_id, state="preparing", since=stamp, start=str(meeting.get("start") or ""))
         try:
-            sources = [{**source, "id": f"S{n}"} for n, source in enumerate(self.gather(meeting), 1)]
+            gathered = [{**source, "id": f"S{n}"} for n, source in enumerate(self.gather(meeting), 1)]
             language = str(self.language())
+            # The invite itself is always a source; with nothing else found it is the only one (MEETONTRACK-213).
+            invite = not gathered
+            sources = gathered + [{**invite_source(meeting, language), "id": f"S{len(gathered) + 1}"}]
             signature = source_signature(sources, language)
         except Exception:
             if recheck:  # the memo stays as it is: a recheck gathers once and never forces a run
@@ -310,15 +318,13 @@ class MemoWriter:
             self._update(event_id, rechecked=True)
             if signature == before.get("signature"):
                 return True
-        if not sources and shown:  # sources can be gone for a while: the earlier memo stays, any wait ends
+        if invite and shown and not (before.get("digest") or {}).get("from_invite"):
+            # sources can be gone for a while: the earlier memo stays, any wait ends
             if not recheck:
                 self._update(event_id, retry_at=None, reason="")
             return True
         settled = {"since": None, "reason": "", "attempts": 0, "rebuild": False, "retry_at": None,
                    "signature": signature, "language": language, "rechecked": start - now <= self.RECHECK}
-        if not sources:
-            self._update(event_id, state="nothing_found", plan=None, **settled)
-            return True
         ticket = reply = None
         live, started = busy(), False
         try:
@@ -333,15 +339,24 @@ class MemoWriter:
                 reply = self.ai.run("memo", memo_prompt(meeting, sources, language), ticket=ticket, web=False,
                                     timeout=self.AI_TIMEOUT)
                 plan, digest = build_plan(event_id, meeting, parse_answer(reply.text, sources), sources, language)
+                if invite:
+                    plan, digest = with_unknowns(plan, digest, meeting, language)
         except NothingSupported:  # the sources name the people but say nothing to prepare from
             if _kept(before):  # an earlier memo stays, also after a rebuild; these sources count as tried
                 self._update(event_id, state="ready", since=None, reason="", attempts=0, rebuild=False)
-            else:
-                self._update(event_id, state="nothing_found", plan=None, provider=ticket.choice["provider"],
-                             model=reply.model or ticket.choice["model"], **settled)
+            else:  # the invite's facts and questions, written without the AI
+                plan, digest = invite_memo(event_id, meeting, language, searched_empty=invite)
+                self._update(event_id, state="ready", plan=plan, digest=digest, provider=ticket.choice["provider"],
+                             model=reply.model or ticket.choice["model"], written_at=stamp, **settled)
             return True
         except Exception as error:
             key = ticket.key if ticket is not None and ticket.state == "ready" else ""
+            if invite and not _kept(before):
+                # No AI (or it failed): the invite's facts and questions stand meanwhile; a ready choice or the
+                # retry writes the AI memo over them.
+                plan, digest = invite_memo(event_id, meeting, language)
+                self._update(event_id, plan=plan, digest=digest, written_at=stamp, provider="", model="")
+                before = {**before, "plan": plan, "digest": digest}
             self._fail(event_id, before, now, _reason(error, replied=reply is not None), signature, key)
             return True
         if live or started:  # nothing spent: the entry goes back to what it was
@@ -421,23 +436,25 @@ class MemoWriter:
         state = entry.get("state")
         if state == "ready":
             plan = entry.get("plan") if isinstance(entry.get("plan"), dict) else {}
-            return self._memo("ready", entry.get("digest") or {}, plan_id=str(plan.get("id") or ""))
+            return self._memo("ready", entry.get("digest") or {}, plan_id=str(plan.get("id") or ""),
+                              from_invite=bool((entry.get("digest") or {}).get("from_invite")))
         if state == "failed":
             return self._memo("failed", reason=entry.get("reason") or "", retry_at=entry.get("retry_at"))
         if state == "preparing":
             return self._memo("preparing", since=entry.get("since"))
-        return self._memo("nothing_found" if state == "nothing_found" else "none")
+        return self._memo("none")
 
     @staticmethod
     def _memo(state: str, digest: dict | None = None, plan_id: str = "", written_by: str = "app",
-              since: str | None = None, reason: str = "", retry_at: str | None = None) -> dict:
+              since: str | None = None, reason: str = "", retry_at: str | None = None,
+              from_invite: bool = False) -> dict:
         digest = digest or {}
         return {"state": state, "goal": str(digest.get("goal") or ""),
                 "questions": [str(q) for q in digest.get("questions") or []][:3],
                 "background": str(digest.get("background") or ""),
                 "source_count": int(digest.get("source_count") or 0),
                 "plan_id": plan_id, "written_by": written_by,
-                "since": since, "reason": reason, "retry_at": retry_at}
+                "since": since, "reason": reason, "retry_at": retry_at, "from_invite": from_invite}
 
 
 def _reason(error: Exception, replied: bool) -> str:
@@ -577,4 +594,119 @@ def build_plan(event_id: str, meeting: dict, answer: dict, sources: list[dict], 
         "memo_markdown": "\n".join(lines)}
     digest = {"goal": answer["goal"]["text"], "questions": [q["text"] for q in answer["questions"]],
               "background": answer["background"]["text"] if answer["background"] else "", "source_count": len(cited)}
+    return plan, digest
+
+
+# MEETONTRACK-213: a memo from the invite itself when the sources know nothing about the other side.
+INVITE_TEXT = {
+    "en": {"label": "Calendar invite", "facts": "From the invite", "unknown": "Not known yet",
+           "title": "Title", "agenda": "Agenda", "organizer": "Organizer", "people": "Attendees",
+           "link": "Call link", "link_yes": "in the invite", "link_no": "not in the invite",
+           "goal": "Find out what {who} want from this call and agree a next step.",
+           "who_fallback": "the other side",
+           "background": "Known only from the invite: {companies}.",
+           "nothing": "Your folders, CRM, calendar and past calls have nothing about {who} yet.",
+           "no_agenda": "The invite does not say what the call is for.",
+           "no_link": "The invite has no call link.",
+           "q_goal": "What would you like to get out of this call?",
+           "q_company": "What does {company} do, and what is your role there?",
+           "q_person": "Could you tell me a little about yourself and your work?",
+           "q_who": "Who else on your side is involved in this decision?"},
+    "ru": {"label": "Приглашение в календаре", "facts": "Из приглашения", "unknown": "Пока неизвестно",
+           "title": "Название", "agenda": "Повестка", "organizer": "Организатор", "people": "Участники",
+           "link": "Ссылка на звонок", "link_yes": "есть в приглашении", "link_no": "нет в приглашении",
+           "goal": "Понять, чего {who} ждут от звонка, и договориться о следующем шаге.",
+           "who_fallback": "собеседники",
+           "background": "Известно только из приглашения: {companies}.",
+           "nothing": "В ваших папках, CRM, календаре и прошлых звонках про {who} пока ничего нет.",
+           "no_agenda": "В приглашении не сказано, зачем звонок.",
+           "no_link": "В приглашении нет ссылки на звонок.",
+           "q_goal": "Что вы хотели бы получить от этого звонка?",
+           "q_company": "Чем занимается {company} и какая у вас там роль?",
+           "q_person": "Расскажите немного о себе и своей работе?",
+           "q_who": "Кто еще с вашей стороны участвует в этом решении?"}}
+
+
+def invite_facts(meeting: dict) -> dict:
+    """What the invite itself says: title, agenda, organizer, outside people with their company domains, call link."""
+    people = outside_attendees([a for a in meeting.get("attendees") or [] if isinstance(a, dict)])
+    description = re.sub(r"<[^>]*>", " ", str(meeting.get("description") or ""))  # calendar descriptions carry HTML
+    organizer = meeting.get("organizer") if isinstance(meeting.get("organizer"), dict) else {}
+    return {"title": " ".join(str(meeting.get("title") or "").split()),
+            "agenda": one_line(" ".join(description.split()), 600),
+            "organizer": "" if organizer.get("self") else
+            " ".join(str(organizer.get("name") or organizer.get("email") or "").split()),
+            "people": [{"name": " ".join(str(a.get("name") or "").split()), "email": str(a.get("email") or "").lower(),
+                        "domain": _domain(a.get("email")) if company_from(str(a.get("email") or "")) else ""}
+                       for a in people],
+            "link": bool(meeting.get("link"))}
+
+
+def _person_line(person: dict) -> str:
+    who = " ".join(filter(None, [person["name"], f"<{person['email']}>" if person["email"] else ""]))
+    return who + (f" ({person['domain']})" if person["domain"] else "")
+
+
+def _fact_lines(facts: dict, text: dict) -> list[str]:
+    lines = [f"{text['title']}: {facts['title']}"] if facts["title"] else []
+    lines += [f"{text['agenda']}: {facts['agenda']}"] if facts["agenda"] else []
+    lines += [f"{text['organizer']}: {facts['organizer']}"] if facts["organizer"] else []
+    if facts["people"]:
+        lines.append(f"{text['people']}: " + "; ".join(_person_line(p) for p in facts["people"]))
+    lines.append(f"{text['link']}: {text['link_yes'] if facts['link'] else text['link_no']}")
+    return lines
+
+
+def invite_source(meeting: dict, language: str) -> dict:
+    """The invite as the one memo source when the connected sources found nothing."""
+    text = INVITE_TEXT.get(language, INVITE_TEXT["en"])
+    return {"kind": "invite", "label": text["label"], "text": "\n".join(_fact_lines(invite_facts(meeting), text))[:1200]}
+
+
+def _who(facts: dict, text: dict) -> str:
+    names = [p["name"] or p["email"] for p in facts["people"]][:3]
+    return ", ".join(filter(None, names)) or text["who_fallback"]
+
+
+def _unknowns(facts: dict, text: dict, searched_empty: bool) -> list[str]:
+    lines = [text["nothing"].format(who=_who(facts, text))] if searched_empty else []
+    lines += [] if facts["agenda"] else [text["no_agenda"]]
+    return lines + ([] if facts["link"] else [text["no_link"]])
+
+
+def with_unknowns(plan: dict, digest: dict, meeting: dict, language: str) -> tuple[dict, dict]:
+    """An AI memo written from the invite alone, with what is not known yet, marked as from the invite."""
+    text = INVITE_TEXT.get(language, INVITE_TEXT["en"])
+    lines = _unknowns(invite_facts(meeting), text, True)
+    markdown = plan["memo_markdown"] + "\n\n" + "\n".join([f"## {text['unknown']}", *(f"- {line}" for line in lines)])
+    return {**plan, "memo_markdown": markdown}, {**digest, "from_invite": True}
+
+
+def invite_memo(event_id: str, meeting: dict, language: str, searched_empty: bool = True) -> tuple[dict, dict]:
+    """The memo written without the AI from the invite: its facts, what is unknown, three questions to ask."""
+    text = INVITE_TEXT.get(language, INVITE_TEXT["en"])
+    goal_heading, questions_heading, _, sources_heading = HEADINGS.get(language, HEADINGS["en"])
+    facts = invite_facts(meeting)
+    company = next((company_from(p["email"]) for p in facts["people"] if p["domain"]), "")
+    companies = ", ".join(dict.fromkeys(p["domain"] for p in facts["people"] if p["domain"]))
+    goal = text["goal"].format(who=_who(facts, text))
+    questions = [text["q_goal"], text["q_company"].format(company=company) if company else text["q_person"],
+                 text["q_who"]]
+    unknown = _unknowns(facts, text, searched_empty)
+    lines = [f"**{goal_heading}.** {goal}", "", f"## {text['facts']}", *(f"- {line}" for line in _fact_lines(facts, text))]
+    lines += ["", f"## {text['unknown']}", *(f"- {line}" for line in unknown)] if unknown else []
+    lines += ["", f"## {questions_heading}", *(f"{n}. {q}" for n, q in enumerate(questions, 1)),
+              "", f"## {sources_heading}", f"- [S1] {text['label']}"]
+    title = facts["title"]
+    plan = {
+        "id": "app-" + hashlib.sha256(event_id.encode()).hexdigest()[:16], "event_id": event_id, "written_by": "app",
+        "starts_at": str(meeting.get("start") or ""), "title": title, "intro": goal,
+        "meeting_link": str(meeting.get("link") or ""),
+        "attendee_aliases": [name for name in search_words(meeting)["names"] if len(name) >= 4],
+        "title_aliases": [title] if title else [], "source_label": "MeetOnTrack",
+        "items": [{"id": f"q{n}", "kind": "question", "text": q} for n, q in enumerate(questions, 1)],
+        "memo_markdown": "\n".join(lines)}
+    digest = {"goal": goal, "questions": questions,
+              "background": text["background"].format(companies=companies) if companies else "",
+              "source_count": 1, "from_invite": True}
     return plan, digest

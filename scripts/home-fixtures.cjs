@@ -23,6 +23,10 @@ const TEXT = {
     longTitle: 'Quarterly review of the supply accounting pilot with every regional office and the central procurement team',
     longGoal: 'Agree on the pilot scope, ', longQuestion: 'Which offices will join the pilot first and why',
     longBackground: 'A long background line that keeps going ', participant: n => `Participant Number${n} Longsurname`,
+    inviteGoal: 'Find out what nina@example.org want from this call and agree a next step.',
+    inviteQuestions: ['What would you like to get out of this call?', 'What does example do, and what is your role there?',
+      'Who else on your side is involved in this decision?'],
+    inviteBackground: 'Known only from the invite: example.org.',
   },
   ru: {
     anna: 'Анна Петрова', company: 'ООО Пример', oleg: 'Олег Иванов', review: 'Обзор пилота', supply: 'Знакомство по учету поставок',
@@ -36,6 +40,10 @@ const TEXT = {
     longTitle: 'Квартальный обзор пилота по учету поставок со всеми региональными офисами и центральной службой закупок',
     longGoal: 'Согласовать объем пилота, ', longQuestion: 'Какие офисы подключатся к пилоту первыми и почему',
     longBackground: 'Длинная строка контекста, которая все продолжается ', participant: n => `Участник Номер${n} Длиннофамильный`,
+    inviteGoal: 'Понять, чего nina@example.org ждут от звонка, и договориться о следующем шаге.',
+    inviteQuestions: ['Что вы хотели бы получить от этого звонка?', 'Чем занимается example и какая у вас там роль?',
+      'Кто еще с вашей стороны участвует в этом решении?'],
+    inviteBackground: 'Известно только из приглашения: example.org.',
   },
 };
 
@@ -82,7 +90,12 @@ function build(name, lang = 'en', now = Date.now()) {
     ready: () => agenda([ready(), preparing(now + 120 * MIN), nothing(at10)]),
     preparing: () => agenda([preparing(now + 40 * MIN, 'evt-prep', now - 8 * MIN), preparing(now + 60 * MIN, 'evt-prep-fresh'), nothing(at10),
       meeting('evt-prep-3', now + 90 * MIN, 30, L.sync, [anna], { memo: memo('preparing') })]),
-    nothing_found: () => agenda([nothing(now + 40 * MIN), preparing(at10, 'evt-prep-2')]),
+    // MEETONTRACK-213: the sources found nothing, so the memo is written from the invite; nothing is connected to add
+    // the contact to (the check connects a CRM and a folder itself).
+    nothing_found: () => agenda([meeting('evt-invite', now + 40 * MIN, 30, L.first, [nina], {
+      external: true, contact_people: [{ name: '', email: nina.email }],
+      memo: memo('ready', { goal: L.inviteGoal, questions: L.inviteQuestions, background: L.inviteBackground,
+        source_count: 1, from_invite: true }) }), preparing(at10, 'evt-prep-2')], { contact_targets: [] }),
     failed: () => agenda([
       meeting('evt-failed', now + 40 * MIN, 30, L.supply, [oleg],
         { memo: memo('failed', { reason: 'ai_no_answer', retry_at: iso(now + 20 * MIN) }) }),

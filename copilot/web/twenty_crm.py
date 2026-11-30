@@ -182,6 +182,18 @@ class TwentyClient:
     def link_note(self, note_id: str, kind: str, identity: str) -> None:
         self._request("POST", "/noteTargets", body={"noteId": note_id, TARGET_FIELD[kind]: identity})
 
+    def companies_by_domain(self, domain: str) -> list[dict]:
+        found = self._list("companies", f"domainName.primaryLinkUrl[ilike]:{_quote('%' + domain + '%')}", 60)
+        # ilike %domain% also finds notacme.com: only the company whose site is that domain.
+        return [c for c in found if isinstance(c.get("id"), str) and isinstance(c.get("domainName"), dict)
+                and _host(c["domainName"].get("primaryLinkUrl")) == domain]
+
+    def create(self, kind: str, body: dict) -> str:
+        found = records(self._request("POST", f"/{PLURAL[kind]}", body=body))
+        if not found:
+            raise TwentyError("invalid_response")
+        return found[0]["id"]
+
     def update_opportunity(self, identity: str, values: dict) -> None:
         self._request("PATCH", f"/opportunities/{urllib.parse.quote(identity)}", body=values)
 
@@ -596,6 +608,41 @@ def apply_stage(client: TwentyClient, opportunity_id: str, stage: str) -> None:
     if stage not in {o["value"] for o in options}:
         raise ValueError("invalid_stage")
     client.update_opportunity(opportunity_id, {"stage": stage})
+
+
+def add_contacts(client: TwentyClient, people: list[dict]) -> dict:
+    """Add contact (MEETONTRACK-213): each person (name, email, company label) becomes a CRM person, linked to the
+    company of their e-mail domain, found by its site or created once. An e-mail already in the CRM is left as it is;
+    a public mailbox gets no company. A malformed e-mail is skipped; a person the CRM refuses is failed and the
+    others still go."""
+    created, existing, skipped, failed, companies = [], [], [], [], {}
+    for person in people:
+        email = str(person.get("email") or "").strip().lower()
+        if not EMAIL.fullmatch(email):
+            skipped.append(email)
+            continue
+        try:
+            if client.people_by_email(email):
+                existing.append(email)
+                continue
+            domain = email.rpartition("@")[2]
+            if domain not in PUBLIC_DOMAINS and domain not in companies:
+                found = client.companies_by_domain(domain)
+                companies[domain] = found[0]["id"] if found else client.create(
+                    "company", {"name": str(person.get("company") or domain)[:200],
+                                "domainName": {"primaryLinkUrl": f"https://{domain}"}})
+            first, _, last = " ".join(str(person.get("name") or "").split()).partition(" ")
+            # PERSON_FIRST, PERSON_LAST and PERSON_EMAIL as a body.
+            body = {"name": {"firstName": first[:200], "lastName": last[:200]}, "emails": {"primaryEmail": email}}
+            if companies.get(domain):
+                body["companyId"] = companies[domain]
+            client.create("person", body)
+            created.append(email)
+        except TwentyError as error:
+            failed.append(email)
+            if not created and not existing and len(failed) == len(people) - len(skipped):
+                raise error  # the CRM refused everyone: report why
+    return {"created": created, "existing": existing, "skipped": skipped, "failed": failed}
 
 
 class TwentyContext:

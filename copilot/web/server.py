@@ -55,11 +55,12 @@ from meet_participants import meet_active_speaker, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
 from first_run import AIReadiness
 from ai_providers import AIChoiceError, AIService, SignIns
+import contact_cards
 import memo_check
 from fact_check import FactChecks, extraction_rules, fetch_text, parse_claims, strip_claims, verify as verify_fact, with_speakers
 from stt import STTService
 from local_context import LocalContext
-from memo_writer import MemoWriter, folder_sources, moment, past_reports, search_words
+from memo_writer import MemoWriter, company_from, folder_sources, moment, outside_attendees, past_reports, search_words
 from private_dirs import private_dir
 from recording_control import RecordingControl
 from call_feed import SPEAKABLE_RULE, analysed_watermark, heard_question, provisional_marks
@@ -2703,7 +2704,8 @@ def memo_sources(meeting: dict) -> list[dict]:
         crm = TWENTY_CONTEXT._generation
     with GOOGLE_CONTEXT._lock:
         google = GOOGLE_CONTEXT._generation
-    query = " ".join(words["names"] + [words["company"]] + words["title"]).strip()[:160]
+    # With the e-mails: a contact card added from the invite names the person by e-mail (MEETONTRACK-213).
+    query = " ".join(words["names"] + words["emails"] + [words["company"]] + words["title"]).strip()[:160]
     found = {"folder": folder_sources(LOCAL_CONTEXT.search(query)["items"], words, limit=3) if query else []}
     found["crm"] = [{"kind": "crm", "label": f"CRM {item.get('type')}: {item.get('name') or item.get('title') or ''}"[:200],
                      "text": json.dumps(item, ensure_ascii=False)[:1200]}
@@ -2764,6 +2766,139 @@ def memo_language() -> str:
 
 
 MEMOS = MemoWriter(MEMOS_FILE, AI, memo_sources, memo_language)
+
+
+def crm_destination() -> dict | None:
+    """The CRM as Add contact names it while the Twenty channel is on with a URL and a saved key: its address and,
+    as its identity, the saved workspace URL (the key is not read); else None."""
+    from delivery_settings import enabled
+    settings = getattr(ARCHIVE, "delivery_settings", None)
+    raw = settings.read() if settings is not None else {}
+    if not enabled(raw, "twenty"):
+        return None
+    url = str(raw.get("twenty_url") or "")
+    return {"label": urlsplit(url).hostname or "Twenty", "id": url}
+
+
+# read time, folder generation, picked folder, a scan running: Home polls the agenda, so the pick (which walks the
+# folders, bounded like the folder search) is made off that path and kept for a minute.
+_CONTACT_FOLDER: list = [0.0, "", None, False]
+_CONTACT_LOCK = threading.Lock()
+
+
+def _pick_contact_folder(generation: str) -> str | None:
+    picked = contact_cards.pick_folder([str(row.get("path") or "") for row in LOCAL_CONTEXT.snapshot()])
+    with _CONTACT_LOCK:
+        _CONTACT_FOLDER[:] = [time.monotonic(), generation, picked, False]
+    return picked
+
+
+def contact_folder(wait: bool = False) -> str | None:
+    """The connected folder Add contact writes to: the first that already keeps contacts, else the first one.
+    Without `wait` (the agenda) a stale pick is refreshed in the background and none is offered until it is made;
+    with `wait` (the write itself) it is made now."""
+    generation = LOCAL_CONTEXT.generation()
+    with _CONTACT_LOCK:
+        fresh = _CONTACT_FOLDER[1] == generation and time.monotonic() - _CONTACT_FOLDER[0] <= 60
+        known = _CONTACT_FOLDER[2] if _CONTACT_FOLDER[1] == generation else None
+        start = not fresh and not wait and not _CONTACT_FOLDER[3]
+        if start:
+            _CONTACT_FOLDER[3] = True
+    if fresh:
+        return known
+    if wait:
+        return _pick_contact_folder(generation)
+    if start:
+        threading.Thread(target=_pick_contact_folder, args=(generation,), name="contact-folder", daemon=True).start()
+    return known
+
+
+def contact_targets(wait: bool = False) -> list[dict]:
+    return contact_cards.targets(crm_destination(), contact_folder(wait) if LOCAL_CONTEXT.snapshot() else None)
+
+
+class DestinationsChanged(ValueError):
+    """What is connected differs from what the person confirmed: the dialog asks again (409)."""
+
+
+def add_contacts(payload: dict) -> dict:
+    """Add contact (MEETONTRACK-213): the confirmed outside people of an upcoming meeting go to the destinations the
+    person confirmed in the dialog (the CRM by its workspace URL, a folder by its path), only to those, and only while
+    exactly those are still connected; `only` retries some of them. The CRM client checked against the confirmed
+    workspace is the one that writes. The memo is then written again with the new records as sources; a failure of
+    that refresh is reported apart from the writes. Each destination reports every e-mail as "added", "present"
+    (already there), "skipped" or "failed"; only the first two count as done. Only the invite's own e-mails are
+    accepted; the names are the ones the person confirmed."""
+    event_id = payload.get("event_id")
+    if not isinstance(event_id, str) or not 0 < len(event_id) <= 1024:
+        raise ValueError("Send event_id: the calendar event of the people to add")
+    meeting = next((m for m in PLANS.agenda()["meetings"] if m.get("event_id") == event_id), None)
+    if meeting is None:
+        raise ValueError("not_an_upcoming_meeting")
+    invited = {str(a.get("email") or "").strip().lower() for a in outside_attendees(meeting.get("attendees") or [])}
+    people: dict[str, dict] = {}
+    for row in payload.get("people") if isinstance(payload.get("people"), list) else []:
+        email = str(row.get("email") or "").strip().lower() if isinstance(row, dict) else ""
+        if email and email in invited and email not in people:
+            company = company_from(email)
+            people[email] = {"name": " ".join(str(row.get("name") or "").split())[:200], "email": email,
+                             "company": company, "domain": email.rpartition("@")[2] if company else ""}
+    if not people:
+        raise ValueError("no_people")
+    key = contact_cards.destination_key
+    current = {key(item) for item in contact_targets(wait=True)}
+    confirmed = payload.get("destinations") if isinstance(payload.get("destinations"), list) else []
+    if not current or sorted(map(key, confirmed)) != sorted(current):
+        raise DestinationsChanged("destinations_changed")
+    only = payload.get("only")
+    chosen = current & {key(item) for item in only} if isinstance(only, list) else current
+    client = None
+    if any(kind == "crm" for kind, _ in chosen):
+        client = twenty_reader()
+        workspace = client.base.removesuffix("/rest") if client is not None else ""
+        try:
+            same = client is not None and workspace == twenty_crm.normalize_url(dict(chosen)["crm"])
+        except ValueError:
+            same = False
+        if not same:  # the key or the workspace changed after the dialog was shown
+            raise DestinationsChanged("destinations_changed")
+    result: dict[str, dict] = {}
+    failed = {email: "failed" for email in people}
+    if client is not None:
+        try:
+            done = twenty_crm.add_contacts(client, list(people.values()))
+            states = {**failed, **{e: "skipped" for e in done.get("skipped", [])}, **{e: "added" for e in done["created"]},
+                      **{e: "present" for e in done["existing"]}}
+            result["crm"] = {**done, "people": states}
+        except twenty_crm.TwentyError as error:
+            result["crm"] = {"error": str(error), "people": failed}
+        TWENTY_CONTEXT.reset()  # a created company changes the cached name lists
+    for kind, path in chosen:
+        if kind != "folder":
+            continue
+        # The CRM calls took a while: the folder must still be the connected one, as it was confirmed.
+        if contact_folder(wait=True) != path:
+            result["folder"] = {"error": "destinations_changed", "people": failed}
+            continue
+        root, outcomes = Path(path), {}
+        try:
+            written = contact_cards.write_cards(
+                root, contact_cards.layout(root) or contact_cards.FALLBACK, list(people.values()),
+                str(meeting.get("title") or ""), str(meeting.get("start") or "")[:10], memo_language(), outcomes)
+            result["folder"] = {"written": written, "people": {**failed, **outcomes}}
+        except OSError:
+            result["folder"] = {"error": "folder_unavailable", "people": failed}
+    refresh = "skipped"
+    if any(state in ("added", "present") for value in result.values() for state in value["people"].values()):
+        try:
+            MEMOS.rebuild(event_id, PLANS.agenda())
+            refresh = "started"
+        except ValueError:  # it started meanwhile or got a file plan: nothing to write again
+            pass
+        except Exception as error:  # the records are written: the memo refresh failing is reported, not a 500
+            print(f"contacts {event_id}: memo refresh failed {type(error).__name__}", flush=True)
+            refresh = "failed"
+    return {"results": result, "memo_refresh": refresh}
 
 
 def fact_source(raw: str) -> tuple[str, str | None]:
@@ -3018,7 +3153,15 @@ def agenda_payload(now=None) -> dict:
     if supported:
         SKIPS.clip(agenda["meetings"], restore=complete_agenda(agenda, state))
     agenda["skip_recording_supported"] = supported
-    agenda["meetings"] = [{**meeting, "skip_recording": supported and SKIPS.skipped(meeting)}
+    agenda["contact_targets"] = contact_targets()  # where Add contact writes; none: no button (MEETONTRACK-213)
+    # The invite's description stays on the server: the page never shows it.
+    agenda["meetings"] = [{**{k: v for k, v in meeting.items() if k != "description"},
+                           "skip_recording": supported and SKIPS.skipped(meeting),
+                           # Add contact prefills its dialog with these: the invite's outside people (also once the
+                           # memo was written again, while a destination that failed is retried).
+                           "contact_people": [{"name": str(a.get("name") or ""), "email": str(a.get("email") or "")}
+                                              for a in outside_attendees(meeting.get("attendees") or []) if a.get("email")]
+                           if agenda["contact_targets"] and meeting.get("external") else []}
                           for meeting in agenda["meetings"]]
     return agenda
 
@@ -3901,6 +4044,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Send event_id: the calendar event of the memo to write again")
                 MEMOS.rebuild(event_id, PLANS.agenda())  # ValueError (400) unless upcoming, external, no file plan
                 self._json({"ok": True})
+            elif path == "/api/contacts":
+                try:
+                    self._json({"ok": True, **add_contacts(payload)})
+                except DestinationsChanged as exc:  # the dialog shows what is connected now and asks again
+                    self._json({"ok": False, "error": str(exc), "destinations": contact_targets()}, HTTPStatus.CONFLICT)
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
         except (BoundaryConflict, BoundaryUnavailable) as exc:

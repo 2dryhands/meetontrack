@@ -319,79 +319,96 @@ const checks = {
     assert.match(await page.locator('#home .row .state').nth(1).innerText(), /дольше обычного|longer than usual/);
     assert.equal(await page.evaluate(() => document.activeElement.dataset.marked), '1', 'focus stays on the call link');
   },
-  // R37: each label names its destination, and the destination carries the same name.
+  // MEETONTRACK-213: sources that found nothing give a memo written from the invite, never "nothing found" and never
+  // Connect mail. Add contact shows only with somewhere to put the contact, names the destinations, writes only to
+  // them, keeps a failed one visible and retries only that one, and asks again when what is connected changed.
   async nothing_found(page, lang) {
     const row = page.locator('#home .row.next');
-    assert.deepEqual(await row.locator('.actions > *').evaluateAll(nodes => nodes.map(node => [node.textContent, node.className])),
-      lang === 'ru' ? [['Подключить почту', ''], ['Подключить папку', 'ql'], ['Перейти в звонок', 'ql']]
-        : [['Connect mail', ''], ['Connect a folder', 'ql'], ['Join the call', 'ql']]);
-    const onScreen = selector => page.locator(selector).evaluate(node => {
-      const box = node.getBoundingClientRect();
-      return node.checkVisibility() && box.top >= document.querySelector('.topbar').getBoundingClientRect().bottom && box.bottom <= innerHeight;
-    });
-    // The calendar row says only what is missing (the calendar itself works: the meeting is on Home).
-    assert.equal(await row.locator('.state').innerText(), lang === 'ru' ? 'О собеседнике в ваших источниках пока ничего нет.'
-      : 'Nothing about this contact in your sources yet.');
-    // Connect mail: Settings at the Google section, named after mail. The calendar is read, so Google is connected:
-    // focus goes to the Mail box, on screen. Escape closes Settings and focus comes back to Connect mail.
-    const connect = row.locator('.actions button', { hasText: /^(Подключить почту|Connect mail)$/ });
-    // A click that does not focus the button (WebKit, the macOS app): Escape still returns focus to it.
-    await connect.evaluate(node => node.click());
-    await page.locator('#settings-panel').waitFor({ state: 'visible' });
-    await page.waitForFunction(() => document.activeElement?.matches('#google-sources input[value="gmail"]'));
-    assert.equal(await onScreen('#google-sources input[value="gmail"]'), true, 'the Mail box is on screen');
-    await page.keyboard.press('Escape');
-    assert.equal(await page.locator('#settings-panel').isVisible(), false);
-    assert.equal(await connect.evaluate(node => node === document.activeElement), true, 'focus back on Connect mail');
-    // Settings from Menu after that deep link open at their top, with the focused heading on screen.
-    await page.locator('#menu-button').click();
-    await page.locator('#settings-open').click();
-    await page.waitForFunction(() => document.activeElement?.id === 'settings-heading');
-    assert.equal(await onScreen('#settings-heading'), true, 'the Settings heading is on screen');
-    await page.keyboard.press('Escape');
-    // Google signed out since: the plain sign-in step, Connect Google, on screen also in a 400 x 480 window.
-    await page.setViewportSize({ width: 400, height: 480 });
-    await page.route('**/api/google-context', route => route.fulfill({ json: { ok: true, connected: false, client_configured: true, sources: {} } }));
-    await connect.click();
-    await page.waitForFunction(() => document.activeElement?.id === 'google-connect');
-    assert.equal(await onScreen('#google-connect'), true, 'Connect Google is on screen');
-    await page.keyboard.press('Escape');
-    await page.setViewportSize({ width: 1440, height: 900 });
-    // First time, no Google profile chosen: the documented first step is the own OAuth client under Report storage
-    // and delivery (docs/DELIVERY.md); focus goes to its account choice, on screen.
-    await page.unroute('**/api/google-context');
-    await page.route('**/api/google-context', route => route.fulfill({ json: { ok: true, connected: false, client_configured: false, profile: '', sources: {} } }));
-    await connect.click();
-    await page.waitForFunction(() => document.activeElement?.id === 'delivery-profile');
-    assert.equal(await onScreen('#delivery-profile'), true, 'the Google account choice is on screen');
-    await page.keyboard.press('Escape');
-    // A named gws profile whose sign-in is not set up: the line that says so, focused on the gws guide link.
-    await page.unroute('**/api/google-context');
-    await page.route('**/api/google-context', route => route.fulfill({ json: { ok: true, connected: false, client_configured: false, profile: 'work', sources: {} } }));
-    await connect.click();
-    await page.waitForFunction(() => document.activeElement?.closest('#google-account'));
-    assert.deepEqual(await page.evaluate(() => [document.getElementById('google-account').textContent, document.activeElement.getAttribute('href')]),
-      [lang === 'ru' ? 'Чтобы войти в Google, сначала один раз настройте программу gws от Google, это около 5 минут. Как настроить'
-        : 'Signing in to Google needs a one-time setup of gws, a program from Google, about 5 minutes. How to set it up',
-      `https://github.com/AIAgentLbs/meetontrack/blob/main/docs/CONTEXT_SOURCES.md#${lang === 'ru' ? 'ru-calendar' : 'install-the-calendar-reader-gws'}`]);
-    assert.equal(await page.locator('#google-context-settings > summary').innerText(),
-      lang === 'ru' ? 'Google: почта, календарь, файлы' : 'Google: mail, calendar, files');
-    assert.equal(await page.locator('#google-sources label', { has: page.locator('input[value="gmail"]') }).innerText(),
-      lang === 'ru' ? 'Почта (Gmail)' : 'Mail (Gmail)');
-    assert.doesNotMatch(await page.locator('#google-context-settings').innerText(), /LLM|A1:Z80|−90/);
-    // Mail gives a snippet, Docs give the excerpts that match: the limits say so, not "the start".
-    assert.match(await page.locator('[data-i18n="google.limits"]').innerText(), lang === 'ru'
-      ? /только заголовки и короткий отрывок письма.*подходящие отрывки документа/ : /headers and snippets.*relevant excerpts of a document/);
-    await page.locator('#settings-close').click();
-    // Connect a folder: the folders dialog, titled as the menu item, focused on Choose folder; usable without a recording.
-    await row.locator('.actions a.ql, .actions button.ql').filter({ hasText: /^(Подключить папку|Connect a folder)$/ }).click();
-    await page.waitForFunction(() => document.getElementById('project-dialog').open && document.activeElement?.id === 'context-folder-choose');
-    assert.equal(await page.locator('#project-dialog h2').innerText(), lang === 'ru' ? 'Папки с файлами' : 'File folders');
-    await page.waitForFunction(() => !/Загружаю|Loading/.test(document.getElementById('project-help').textContent));
-    assert.equal(await page.locator('#project-help').innerText(), lang === 'ru'
-      ? 'Проект для звонка можно выбрать, когда идет запись. Папки подключаются в любое время.'
-      : 'You can choose a project for the call while it is recorded. Folders can be connected at any time.');
-    assert.doesNotMatch(await page.locator('#project-dialog').innerText(), /—|Контекст этой встречи|Context for this meeting/);
+    const actions = () => row.locator('.actions > *').evaluateAll(nodes => nodes.map(node => node.textContent));
+    const join = lang === 'ru' ? 'Перейти в звонок' : 'Join the call';
+    const add = lang === 'ru' ? 'Добавить контакт' : 'Add contact';
+    assert.equal(await row.locator('.goal').innerText(), (lang === 'ru' ? 'Цель: ' : 'Goal: ')
+      + 'Find out what nina@example.org want from this call and agree a next step.');
+    assert.equal(await row.locator('.asks li').count(), 3);
+    assert.equal(await row.locator('.state').count(), 0, 'no empty-state line');
+    assert.deepEqual(await actions(), [join], 'nothing connected: no Add contact, no Connect mail');
+    assert.doesNotMatch(await page.locator('#home').innerText(), /Подключить почту|Connect mail|пока ничего нет|Nothing about this contact/);
+
+    const agenda = page.api.fixture.agenda;
+    const crm = { kind: 'crm', label: 'crm.example.org', id: 'https://crm.example.org' };
+    const folder = { kind: 'folder', path: '/Users/example/kb' };
+    const notes = { kind: 'folder', path: '/Users/example/notes' };
+    const wire = target => (target.kind === 'crm' ? { kind: 'crm', id: target.id } : { kind: target.kind, path: target.path });
+    const lastPost = () => page.api.posts.filter(post => post.path === '/api/contacts').at(-1).body;
+    const hasAdd = () => row.locator('.actions button', { hasText: add }).count();
+    agenda.contact_targets = [crm, folder];
+    await page.evaluate(() => refreshAgenda());
+    await row.locator('.actions button', { hasText: add }).waitFor();
+    assert.deepEqual(await actions(), [add, join]);
+
+    const dialog = page.locator('dialog[open]');
+    await row.locator('.actions button', { hasText: add }).click();
+    assert.deepEqual(await dialog.locator('.contact-destinations li').allInnerTexts(), lang === 'ru'
+      ? ['CRM crm.example.org, с компанией по домену почты', 'Папка /Users/example/kb, карточкой как у остальных контактов']
+      : ['CRM crm.example.org, with their company by e-mail domain', 'Folder /Users/example/kb, as a card like the other contacts there']);
+    await dialog.locator('input[type="text"]').fill('Nina Example');
+    // Another folder got connected after the dialog opened: the server refuses, the dialog shows it and asks again.
+    agenda.contact_targets = [crm, notes];
+    page.api.responses['/api/contacts'] = { status: 409, json: { ok: false, error: 'destinations_changed' } };
+    await dialog.locator('button.primary-button').click();
+    await dialog.locator('[role="alert"]').filter({ hasText: /Подключения изменились|What is connected has changed/ }).waitFor();
+    assert.deepEqual(lastPost().destinations, [crm, folder].map(wire), 'the CRM is sent by its workspace URL');
+    assert.match((await dialog.locator('.contact-destinations li').allInnerTexts())[1], /\/Users\/example\/notes/);
+    // The CRM worked, the folder failed: both stay listed with their outcome.
+    page.api.responses['/api/contacts'] = { status: 200, json: { ok: true, memo_refresh: 'started', results: {
+      crm: { created: ['nina@example.org'], existing: [], people: { 'nina@example.org': 'added' } },
+      folder: { error: 'folder_unavailable', people: { 'nina@example.org': 'failed' } } } } };
+    await dialog.locator('button.primary-button').click();
+    await dialog.locator('.contact-failed').waitFor();
+    assert.deepEqual(lastPost(), { event_id: 'evt-invite', people: [{ email: 'nina@example.org', name: 'Nina Example' }],
+      destinations: [crm, notes].map(wire), only: [crm, notes].map(wire) });
+    assert.deepEqual(await dialog.locator('.contact-destinations li span[class^="contact-"]').allInnerTexts(),
+      lang === 'ru' ? ['добавлено', 'не получилось'] : ['added', 'failed']);
+    assert.equal(await dialog.locator('[role="alert"]').innerText(), lang === 'ru'
+      ? 'Добавилось не везде. Повторить можно только там, где не получилось.' : 'Not added everywhere. You can retry only where it failed.');
+    assert.equal(await dialog.locator('button.primary-button').innerText(), lang === 'ru' ? 'Повторить' : 'Retry');
+    // Closed with the folder still missing: Add contact stays, also once the memo is no longer the invite's.
+    await dialog.locator('button.quiet-button').first().click();
+    agenda.meetings[0].memo = { ...agenda.meetings[0].memo, from_invite: false };
+    await page.evaluate(() => refreshAgenda());
+    assert.deepEqual(await actions(), [add, join]);
+    // The folder is disconnected: nothing is left to retry, so no Add contact; connected again, it is back.
+    agenda.contact_targets = [crm];
+    await page.evaluate(() => refreshAgenda());
+    assert.equal(await hasAdd(), 0, 'no retry stuck on a destination that is gone');
+    agenda.contact_targets = [crm, notes];
+    await page.evaluate(() => refreshAgenda());
+    await row.locator('.actions button', { hasText: add }).click();
+    assert.equal(await dialog.locator('button.primary-button').innerText(), lang === 'ru' ? 'Повторить' : 'Retry');
+    // Nothing written (the card was refused) is not success: the folder stays failed.
+    page.api.responses['/api/contacts'] = { status: 200, json: { ok: true, memo_refresh: 'skipped', results: {
+      folder: { written: [], people: { 'nina@example.org': 'skipped' } } } } };
+    await dialog.locator('button.primary-button').click();
+    await dialog.locator('.contact-failed').waitFor();
+    assert.deepEqual(lastPost().only, [wire(notes)], 'the retry writes only where the invitee is missing');
+    // Added now, but the memo could not be written again: the contacts are done, the memo has its own retry.
+    page.api.responses['/api/contacts'] = { status: 200, json: { ok: true, memo_refresh: 'failed', results: {
+      folder: { written: ['contacts/nina.md'], people: { 'nina@example.org': 'added' } } } } };
+    await dialog.locator('button.primary-button').click();
+    const memoRetry = dialog.locator('button', { hasText: lang === 'ru' ? 'Написать памятку заново' : 'Write the memo again' });
+    await memoRetry.waitFor();
+    assert.equal(await dialog.locator('.contact-failed').count(), 0, 'the contacts stay done');
+    assert.equal(await dialog.locator('button.primary-button').isVisible(), false, 'nothing left to add');
+    assert.match(await dialog.locator('[role="alert"]').innerText(), /памятку не удалось|memo could not be written/);
+    const contactPosts = page.api.posts.filter(post => post.path === '/api/contacts').length;
+    await memoRetry.click();
+    await dialog.waitFor({ state: 'detached' });
+    assert.deepEqual(page.api.posts.filter(post => post.path === '/api/memo/rebuild').at(-1).body, { event_id: 'evt-invite' });
+    assert.equal(page.api.posts.filter(post => post.path === '/api/contacts').length, contactPosts, 'memo-only retry');
+    await page.waitForFunction(add => ![...document.querySelectorAll('#home .row.next .actions button')]
+      .some(node => node.textContent === add), add);
+    assert.deepEqual(await actions(), [join], 'every invitee in every destination: Add contact gone with the invite memo');
+    delete page.api.responses['/api/contacts'];
   },
   async failed(page, lang) {
     const row = page.locator('#home .row.next');
