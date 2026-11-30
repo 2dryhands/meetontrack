@@ -9,18 +9,26 @@ import subprocess
 import threading
 import time
 from datetime import date, datetime, time as clock_time, timedelta
+from urllib.parse import urlsplit
 
 from google_context import json_payload
+from journal_links import call_link
 
 
-# The same call services the Mac recorder's CalendarWatcher.conferenceMarkers recognises, regional
-# subdomains included (us05web.zoom.com/j/...).
-MEETING_URL_RE = re.compile(
-    r"https://(?:[\w-]+\.)*(?:(?:telemost\.yandex\.ru|meet\.google\.com|zoom\.us|teams\.microsoft\.com"
-    r"|teams\.live\.com|whereby\.com|webex\.com|meet\.jit\.si|around\.co|gather\.town|discord\.gg"
-    r"|ktalk\.ru|salutejazz\.ru|vkmeet\.ru)(?![\w.-])|zoom\.com/(?:j|my|w)/)[^\s<>\"']*",
-    re.IGNORECASE,
-)
+URL_IN_TEXT_RE = re.compile(r"https://[^\s<>\"']+", re.IGNORECASE)
+
+
+def join_link(text: str) -> str:
+    """The first call join URL in free text; call_link decides what is a call (journal_links, tested there)."""
+    for raw in URL_IN_TEXT_RE.findall(text):
+        url = raw.rstrip("/.,;:!?)]}>")
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            continue
+        if parts.hostname and call_link(parts.hostname, parts.path):
+            return url
+    return ""
 
 
 def is_call(raw: dict, *, has_link: bool) -> bool:
@@ -154,7 +162,7 @@ class CalendarMeetings:
             "timeMax": end.isoformat(), "singleEvents": True,
             "maxResults": 100,
             "fields": "items(id,summary,start,end,location,description,hangoutLink,transparency,eventType,"
-                      "conferenceData(entryPoints(uri)),attendees(email,displayName,self,resource))",
+                      "conferenceData(entryPoints(uri,entryPointType)),attendees(email,displayName,self,resource))",
         }
         events: list[dict] = []
         try:
@@ -183,17 +191,18 @@ class CalendarMeetings:
                     continue
                 conference = raw.get("conferenceData") if isinstance(raw.get("conferenceData"), dict) else {}
                 points = conference.get("entryPoints") if isinstance(conference.get("entryPoints"), list) else []
-                entry_points = [str(point.get("uri") or "") for point in points if isinstance(point, dict)]
-                location = " ".join([*(str(raw.get(k) or "") for k in ("location", "description", "hangoutLink")),
-                                     *entry_points])
-                match = MEETING_URL_RE.search(location)
-                if not is_call(raw, has_link=bool(match or raw.get("hangoutLink") or any(entry_points))):
+                # The calendar's own video entry point is the join action Home offers; then any call link in the event.
+                video = " ".join(str(point.get("uri") or "") for point in points
+                                 if isinstance(point, dict) and point.get("entryPointType") == "video")
+                link = join_link(video) or next((uri for uri in URL_IN_TEXT_RE.findall(video)), "") \
+                    or join_link(" ".join(str(raw.get(k) or "") for k in ("hangoutLink", "location", "description")))
+                if not is_call(raw, has_link=bool(link)):
                     continue
                 events.append({
                     "id": str(raw.get("id") or "")[:1024],
                     "title": str(raw.get("summary") or "")[:250],
                     "start": event_start.isoformat(), "end": event_end.isoformat(),
-                    "link": match.group(0).rstrip("/.,);") if match else "",
+                    "link": link,
                     # Attendees as the calendar gives them (no response status or comments).
                     "attendees": [
                         {"email": str(person.get("email") or "")[:200],

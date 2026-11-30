@@ -161,7 +161,8 @@ class NotACallTests(unittest.TestCase):
     def test_free_event_with_meet_link_stays(self):
         self.assertEqual(self.titles(self.event("Free call", transparency="transparent",
                                                 hangoutLink="https://meet.google.com/abc-defg-hij")), ["Free call"])
-        conference = {"entryPoints": [{"uri": "https://zoom.us/j/123"}]}
+        conference = {"entryPoints": [{"uri": "tel:+1-555-0100", "entryPointType": "phone"},
+                                      {"uri": "https://zoom.us/j/123", "entryPointType": "video"}]}
         events = CalendarMeetings(oauth=lambda: FakeOAuth(answer={"items": [
             self.event("Zoom", transparency="transparent", conferenceData=conference)]})).for_day(date(2026, 11, 26))
         self.assertEqual(events[0]["link"], "https://zoom.us/j/123")
@@ -172,6 +173,20 @@ class NotACallTests(unittest.TestCase):
                                                 description="Join https://us05web.zoom.com/j/8812")), ["Regional"])
         self.assertEqual(self.titles(self.event("Pricing page", transparency="transparent",
                                                 description="https://zoom.com/pricing")), [])
+
+    def test_call_links_follow_journal_links(self):
+        # call_link decides: a vendor's product page is no call, a regional join link is.
+        self.assertEqual(self.titles(self.event("Pricing", transparency="transparent",
+                                                description="https://www.webex.com/pricing/index.html")), [])
+        self.assertEqual(self.titles(self.event("Telemost", transparency="transparent",
+                                                location="https://telemost.360.yandex.ru/j/5512")), ["Telemost"])
+
+    def test_video_entry_point_is_the_join_link(self):
+        conference = {"entryPoints": [{"uri": "https://meet.google.com/abc-defg-hij", "entryPointType": "video"}]}
+        oauth = FakeOAuth(answer={"items": [self.event("Sync", conferenceData=conference,
+                                                       description="Notes: https://zoom.us/j/999")]})
+        events = CalendarMeetings(oauth=lambda: oauth).for_day(date(2026, 11, 26))
+        self.assertEqual(events[0]["link"], "https://meet.google.com/abc-defg-hij")
 
     def test_out_of_office_is_dropped(self):
         self.assertEqual(self.titles(self.event("Away", eventType="outOfOffice"),
@@ -184,7 +199,7 @@ class NotACallTests(unittest.TestCase):
         oauth = FakeOAuth(answer={"items": []})
         CalendarMeetings(oauth=lambda: oauth).for_day(date(2026, 11, 26))
         fields = oauth.calls[0][3]["fields"]
-        for name in ("transparency", "eventType", "conferenceData(entryPoints(uri))"):
+        for name in ("transparency", "eventType", "conferenceData(entryPoints(uri,entryPointType))"):
             self.assertIn(name, fields)
 
 

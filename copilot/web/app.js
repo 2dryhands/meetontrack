@@ -1461,7 +1461,8 @@ function deliveryAuthChannels(channels) {
 
 function openDeliverySettings() {
   if (!elements.archiveDialog.hidden) closeArchive();
-  document.querySelector("#settings-open").click();
+  // Opening reloads the saved settings over the form: an open panel only scrolls, keeping unsaved edits.
+  if (document.querySelector("#settings-panel").hidden) document.querySelector("#settings-open").click();
   document.querySelector("#delivery-settings").scrollIntoView({ block: "start" });
 }
 
@@ -4219,13 +4220,16 @@ async function openFromLink(search = location.search) {
   if (!meetingId) return;
   if (location.search) history.replaceState(null, "", location.pathname);  // A reload must not open it again.
   if (params.get("reason") === "auth_required") return openDeliverySettings();
+  // The report comes forward; closing only hides Settings, its unsaved fields stay as they are.
+  if (!document.querySelector("#settings-panel").hidden) document.querySelector("#settings-close").click();
   selectedArchiveMeeting = meetingId;
   // Each report load bumps archiveDetailRequest; one more than ours means the person
   // picked another report, and the link (only the first choice) leaves them there.
   const before = archiveDetailRequest;
   if (elements.archiveDialog.hidden) await openArchive(); else await refreshArchive();
   if (archiveDetailRequest !== before + 1) return;
-  if (selectedArchiveMeeting !== meetingId) {
+  // Not in the list (a search hides it, or the list is empty): load it by its id all the same.
+  if (selectedArchiveMeeting !== meetingId || !archiveMeetings.some(item => item.meeting_id === meetingId)) {
     await loadArchiveMeeting(meetingId);
     if (archiveDetailRequest !== before + 2) return;
   }
