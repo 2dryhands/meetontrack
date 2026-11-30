@@ -39,6 +39,8 @@ final class AssistantWindow: NSObject, WKNavigationDelegate, WKUIDelegate {
     private let webView: WKWebView
     private let window: NSWindow
     private var loaded = false
+    /// A report asked for before the service was ready: opened once it is (MEETONTRACK-211).
+    private var pendingQuery: String?
 
     init(server: LocalServer) {
         self.server = server
@@ -62,16 +64,26 @@ final class AssistantWindow: NSObject, WKNavigationDelegate, WKUIDelegate {
         server.onEveryReady { [weak self] in
             guard let self, self.loaded else { return }
             let current = self.webView.url
-            guard current?.scheme != "http" || current?.port != self.server.port else { return }
-            self.loadAssistant()
+            let query = self.pendingQuery
+            self.pendingQuery = nil
+            guard current?.scheme != "http" || current?.port != self.server.port else {
+                if let query { self.open(query: query) }
+                return
+            }
+            self.loadAssistant(query: query)
         }
     }
 
     func show(query: String? = nil) {
-        if let query, server.isReady {
+        if let query, !server.isReady {
+            pendingQuery = query
+        } else if let query, loaded {
+            open(query: query)
+        } else if let query {
             loaded = true
             loadAssistant(query: query)
-        } else if !loaded { load() }
+        }
+        if !loaded { load() }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
@@ -87,6 +99,19 @@ final class AssistantWindow: NSObject, WKNavigationDelegate, WKUIDelegate {
             return
         }
         loadAssistant()
+    }
+
+    /// An open page routes the link itself, so a half-filled form is not lost
+    /// to a reload; a page that cannot (another page, an older build) loads it.
+    private func open(query: String) {
+        let page = webView.url
+        guard page?.scheme == "http", page?.port == server.port,
+              let data = try? JSONEncoder().encode(query), let argument = String(data: data, encoding: .utf8)
+        else { return loadAssistant(query: query) }
+        webView.evaluateJavaScript("typeof openFromLink === 'function' ? (openFromLink(\(argument)), true) : false") {
+            [weak self] result, _ in
+            if result as? Bool != true { self?.loadAssistant(query: query) }
+        }
     }
 
     private func loadAssistant(query: String? = nil) {

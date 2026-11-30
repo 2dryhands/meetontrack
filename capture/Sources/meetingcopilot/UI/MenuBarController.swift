@@ -29,6 +29,9 @@ final class MenuBarController {
     /// (MEETONTRACK-189 P2-21).
     private var attention: [String] = []
     private let attentionItem: NSMenuItem
+    /// The report waiting for the person, on its own row: its click opens that
+    /// report, while a capture warning opens the live assistant (MEETONTRACK-211).
+    private let deliveryItem: NSMenuItem
     private let stateLabel: NSMenuItem
     private let transcriptionLabel: NSMenuItem
     private let toggleItem: NSMenuItem
@@ -73,10 +76,13 @@ final class MenuBarController {
         releaseSeparator.isHidden = true
         menu.addItem(releaseSeparator)
 
-        // Clicking it opens the assistant on the problem itself (MEETONTRACK-211).
-        attentionItem = NSMenuItem(title: "", action: #selector(attentionClicked), keyEquivalent: "")
+        // Capture problems: clicking opens the assistant on the live call.
+        attentionItem = NSMenuItem(title: "", action: #selector(openAssistantClicked), keyEquivalent: "")
         attentionItem.isHidden = true
         menu.addItem(attentionItem)
+        deliveryItem = NSMenuItem(title: "", action: #selector(deliveryClicked), keyEquivalent: "")
+        deliveryItem.isHidden = true
+        menu.addItem(deliveryItem)
 
         let assistant = NSMenuItem(title: localised("Open MeetOnTrack assistant", "Открыть помощник MeetOnTrack"), action: #selector(openAssistantClicked), keyEquivalent: "o")
         menu.addItem(assistant)
@@ -202,6 +208,7 @@ final class MenuBarController {
         for item in [
             toggleItem, pauseItem, autoRecordItem, showWindow, openFolder,
             recordings, settings, setupItem, updatesItem, about, quit, assistant, releaseItem, attentionItem,
+            deliveryItem,
         ] {
             item.target = self
         }
@@ -325,10 +332,12 @@ final class MenuBarController {
 
     /// Problems that need the person, one line each; empty clears them. The
     /// idle icon turns red with a "!" so the menu bar says so without a click.
-    func updateAttention(_ lines: [String]) {
-        attention = lines
+    func updateAttention(_ lines: [String], delivery: String? = nil) {
+        attention = lines + (delivery.map { [$0] } ?? [])
         attentionItem.title = "⚠︎ " + lines.joined(separator: " · ")
         attentionItem.isHidden = lines.isEmpty
+        deliveryItem.title = "⚠︎ " + (delivery ?? "")
+        deliveryItem.isHidden = delivery == nil
         update(state: state, elapsed: elapsed)
     }
 
@@ -354,7 +363,7 @@ final class MenuBarController {
     }
 
     @objc private func openAssistantClicked() { onOpenAssistant?() }
-    @objc private func attentionClicked() { (onOpenAttention ?? onOpenAssistant)?() }
+    @objc private func deliveryClicked() { (onOpenAttention ?? onOpenAssistant)?() }
     @objc private func toggleClicked() { onToggle?() }
     @objc private func pauseClicked() { onTogglePause?() }
     @objc private func autoRecordClicked() { onToggleAutoRecord?() }

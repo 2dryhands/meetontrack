@@ -49,6 +49,12 @@ class MeetingLibraryTests(unittest.TestCase):
         self.assertEqual(self.archive.source_signature(self.archive.detail("example")), signature,
                          "Renaming the library must not trigger automatic report regeneration/delivery")
 
+    def test_rename_renames_the_delivery_label(self):
+        # The menu bar names a report waiting for the person by this label (MEETONTRACK-211).
+        self.assertEqual(self.archive._delivery_label("example")["title"], "Customer discussion")
+        self.archive.rename_meeting("example", "Integration pilot")
+        self.assertEqual(self.archive._delivery_label("example")["title"], "Integration pilot")
+
     def test_restart_without_translation_cache_keeps_archived_translation(self):
         # Live translations live only in memory; after a service restart (or with no
         # translation provider chosen) the re-saved snapshot lacks them.

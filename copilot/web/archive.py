@@ -1012,6 +1012,7 @@ class MeetingArchive:
             path = self.archive_root / meeting_id / "library.json"
             preferences = _json(path, {})
             _atomic_json(path, {**preferences, "title": title})
+            self._delivery_labels.pop(meeting_id, None)  # The menu bar names it by the new title.
             return self.detail(meeting_id)
 
     @staticmethod

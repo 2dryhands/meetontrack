@@ -52,5 +52,14 @@ struct MenuBarAttentionTests {
         menu.updateAttention([])
         #expect(!menu.offeredItemTitles.contains { $0.contains("Report not sent") })
         #expect(!menu.statusItemTitle.contains("!"))
+
+        // A waiting report has its own row, so a capture warning never opens an old report.
+        menu.updateAttention(["Microphone lost"], delivery: "Report waits")
+        #expect(menu.offeredItemTitles.contains("⚠︎ Microphone lost"))
+        #expect(menu.offeredItemTitles.contains("⚠︎ Report waits"))
+        menu.updateAttention([], delivery: "Report waits")
+        #expect(!menu.offeredItemTitles.contains { $0.contains("Microphone") })
+        #expect(menu.statusItemTitle.contains("!"))
+        menu.updateAttention([])
     }
 }

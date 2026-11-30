@@ -166,6 +166,13 @@ class NotACallTests(unittest.TestCase):
             self.event("Zoom", transparency="transparent", conferenceData=conference)]})).for_day(date(2026, 11, 26))
         self.assertEqual(events[0]["link"], "https://zoom.us/j/123")
 
+    def test_free_event_with_regional_zoom_link_stays(self):
+        # The Mac recorder already treats us05web.zoom.com/j/... as a call link.
+        self.assertEqual(self.titles(self.event("Regional", transparency="transparent",
+                                                description="Join https://us05web.zoom.com/j/8812")), ["Regional"])
+        self.assertEqual(self.titles(self.event("Pricing page", transparency="transparent",
+                                                description="https://zoom.com/pricing")), [])
+
     def test_out_of_office_is_dropped(self):
         self.assertEqual(self.titles(self.event("Away", eventType="outOfOffice"),
                                      self.event("Focus", eventType="focusTime")), [])

@@ -481,7 +481,7 @@ final class AppController {
 
     private func refreshAttention() {
         let capture = ["far-end", "microphone"].compactMap { captureLines[$0] }
-        menuBar.updateAttention(capture + (deliveryLine.map { [$0] } ?? []))
+        menuBar.updateAttention(capture, delivery: deliveryLine)
     }
 
     private func setCaptureAttention(_ key: String, _ line: String?) {

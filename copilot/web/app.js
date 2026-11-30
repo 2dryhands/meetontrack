@@ -4210,17 +4210,25 @@ document.querySelector("#google-search-form").addEventListener("submit", async e
   finally { googleControls(false); }
 });
 
-// The menu bar's "reports wait for you" opens here (MEETONTRACK-211): /?meeting=<id>&reason=<reason>.
+// The menu bar's "report waits for you" opens here (MEETONTRACK-211): /?meeting=<id>&reason=<reason>,
+// or the app calls openFromLink(search) on an open page, so nothing typed is lost to a reload.
 // A sign-in waits in the delivery settings; a CRM choice waits in that meeting's report.
-async function openFromLink() {
-  const params = new URLSearchParams(location.search);
+async function openFromLink(search = location.search) {
+  const params = new URLSearchParams(search);
   const meetingId = params.get("meeting");
   if (!meetingId) return;
-  history.replaceState(null, "", location.pathname);  // A reload must not open it again.
+  if (location.search) history.replaceState(null, "", location.pathname);  // A reload must not open it again.
   if (params.get("reason") === "auth_required") return openDeliverySettings();
   selectedArchiveMeeting = meetingId;
-  await openArchive();
-  if (selectedArchiveMeeting !== meetingId) await loadArchiveMeeting(meetingId);
+  // Each report load bumps archiveDetailRequest; one more than ours means the person
+  // picked another report, and the link (only the first choice) leaves them there.
+  const before = archiveDetailRequest;
+  if (elements.archiveDialog.hidden) await openArchive(); else await refreshArchive();
+  if (archiveDetailRequest !== before + 1) return;
+  if (selectedArchiveMeeting !== meetingId) {
+    await loadArchiveMeeting(meetingId);
+    if (archiveDetailRequest !== before + 2) return;
+  }
   const choice = elements.archiveDetail.querySelector(".twenty-controls input[type=search]");
   (choice?.parentElement || elements.archiveDetail.querySelector(".delivery-retry-controls"))?.scrollIntoView({ block: "center" });
   choice?.focus({ preventScroll: true });

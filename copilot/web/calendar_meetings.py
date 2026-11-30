@@ -13,8 +13,12 @@ from datetime import date, datetime, time as clock_time, timedelta
 from google_context import json_payload
 
 
+# The same call services the Mac recorder's CalendarWatcher.conferenceMarkers recognises, regional
+# subdomains included (us05web.zoom.com/j/...).
 MEETING_URL_RE = re.compile(
-    r"https://(?:telemost\.yandex\.ru|meet\.google\.com|zoom\.us|teams\.microsoft\.com)/[^\s<>\"']+",
+    r"https://(?:[\w-]+\.)*(?:(?:telemost\.yandex\.ru|meet\.google\.com|zoom\.us|teams\.microsoft\.com"
+    r"|teams\.live\.com|whereby\.com|webex\.com|meet\.jit\.si|around\.co|gather\.town|discord\.gg"
+    r"|ktalk\.ru|salutejazz\.ru|vkmeet\.ru)(?![\w.-])|zoom\.com/(?:j|my|w)/)[^\s<>\"']*",
     re.IGNORECASE,
 )
 
