@@ -34,7 +34,7 @@ class CollapseLinksTests(unittest.TestCase):
                  "https://telemost.yandex.ru/j/5512", "https://telemost.360.yandex.ru/j/5512",
                  "https://acme.webex.com/meet/bob", "https://meet.jit.si/standup", "https://whereby.com/acme",
                  "https://join.skype.com/abcDEF", "https://acme.webex.com/acme/j.php?MTID=m1",
-                 "https://us05web.zoom.com/j/8812", "https://acme.ktalk.ru/room1"]
+                 "https://us05web.zoom.com/j/8812", "https://us06web.zoom.com/w/9812", "https://acme.ktalk.ru/room1"]
         stored = [item("URL", url, n) for n, url in enumerate(calls)]
         stored.append(item("SERVICE", "Google Meet — https://meet.google.com/abc-defg-hij", 30))
         self.assertEqual(collapse_links(stored), [])

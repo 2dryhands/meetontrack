@@ -1461,7 +1461,8 @@ function deliveryAuthChannels(channels) {
 
 function openDeliverySettings() {
   if (!elements.archiveDialog.hidden) closeArchive();
-  document.querySelector("#settings-open").click();
+  // Opening reloads the saved settings over the form: an open panel only scrolls, keeping unsaved edits.
+  if (document.querySelector("#settings-panel").hidden) document.querySelector("#settings-open").click();
   document.querySelector("#delivery-settings").scrollIntoView({ block: "start" });
 }
 
@@ -4210,8 +4211,36 @@ document.querySelector("#google-search-form").addEventListener("submit", async e
   finally { googleControls(false); }
 });
 
+// The menu bar's "report waits for you" opens here (MEETONTRACK-211): /?meeting=<id>&reason=<reason>,
+// or the app calls openFromLink(search) on an open page, so nothing typed is lost to a reload.
+// A sign-in waits in the delivery settings; a CRM choice waits in that meeting's report.
+async function openFromLink(search = location.search) {
+  const params = new URLSearchParams(search);
+  const meetingId = params.get("meeting");
+  if (!meetingId) return;
+  if (location.search) history.replaceState(null, "", location.pathname);  // A reload must not open it again.
+  if (params.get("reason") === "auth_required") return openDeliverySettings();
+  // The report comes forward; closing only hides Settings, its unsaved fields stay as they are.
+  if (!document.querySelector("#settings-panel").hidden) document.querySelector("#settings-close").click();
+  selectedArchiveMeeting = meetingId;
+  // Each report load bumps archiveDetailRequest; one more than ours means the person
+  // picked another report, and the link (only the first choice) leaves them there.
+  const before = archiveDetailRequest;
+  if (elements.archiveDialog.hidden) await openArchive(); else await refreshArchive();
+  if (archiveDetailRequest !== before + 1) return;
+  // Not in the list (a search hides it, or the list is empty): load it by its id all the same.
+  if (selectedArchiveMeeting !== meetingId || !archiveMeetings.some(item => item.meeting_id === meetingId)) {
+    await loadArchiveMeeting(meetingId);
+    if (archiveDetailRequest !== before + 2) return;
+  }
+  const choice = elements.archiveDetail.querySelector(".twenty-controls input[type=search]");
+  (choice?.parentElement || elements.archiveDetail.querySelector(".delivery-retry-controls"))?.scrollIntoView({ block: "center" });
+  choice?.focus({ preventScroll: true });
+}
+
 applyLanguage();
 void state();
+void openFromLink();
 void refreshAgenda();
 setInterval(() => void refreshAgenda(), 60000);
 // Freshness must expire even when a request never returns. An old response

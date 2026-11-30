@@ -142,6 +142,76 @@ class OAuthCalendarTests(unittest.TestCase):
         self.assertEqual(CalendarMeetings(executable="/bin/gws", oauth=lambda: mail_only).state(), "not_connected")
 
 
+class NotACallTests(unittest.TestCase):
+    """MEETONTRACK-212: free events and non-default event types are not calls."""
+
+    def titles(self, *items):
+        oauth = FakeOAuth(answer={"items": list(items)})
+        return [e["title"] for e in CalendarMeetings(oauth=lambda: oauth).for_day(date(2026, 11, 26))]
+
+    def event(self, summary, **extra):
+        return {"id": summary, "summary": summary, "start": EVENT["start"], "end": EVENT["end"],
+                "attendees": [{"email": "visitor@example.com", "displayName": "Visitor"}], **extra}
+
+    def test_free_event_without_link_is_dropped(self):
+        # A recurring home visit booked by someone else: free, no call link. Recurrence alone is no reason.
+        self.assertEqual(self.titles(self.event("Home visit", transparency="transparent",
+                                                recurringEventId="series-1", location="Home")), [])
+
+    def test_free_event_with_meet_link_stays(self):
+        self.assertEqual(self.titles(self.event("Free call", transparency="transparent",
+                                                hangoutLink="https://meet.google.com/abc-defg-hij")), ["Free call"])
+        conference = {"entryPoints": [{"uri": "tel:+1-555-0100", "entryPointType": "phone"},
+                                      {"uri": "https://zoom.us/j/123", "entryPointType": "video"}]}
+        events = CalendarMeetings(oauth=lambda: FakeOAuth(answer={"items": [
+            self.event("Zoom", transparency="transparent", conferenceData=conference)]})).for_day(date(2026, 11, 26))
+        self.assertEqual(events[0]["link"], "https://zoom.us/j/123")
+
+    def test_free_event_with_regional_zoom_link_stays(self):
+        # The Mac recorder already treats us05web.zoom.com/j/... as a call link.
+        self.assertEqual(self.titles(self.event("Regional", transparency="transparent",
+                                                description="Join https://us05web.zoom.com/j/8812")), ["Regional"])
+        self.assertEqual(self.titles(self.event("Pricing page", transparency="transparent",
+                                                description="https://zoom.com/pricing")), [])
+
+    def test_call_links_follow_journal_links(self):
+        # call_link decides: a vendor's product page is no call, a regional join link is.
+        self.assertEqual(self.titles(self.event("Pricing", transparency="transparent",
+                                                description="https://www.webex.com/pricing/index.html")), [])
+        self.assertEqual(self.titles(self.event("Telemost", transparency="transparent",
+                                                location="https://telemost.360.yandex.ru/j/5512")), ["Telemost"])
+
+    def test_provider_home_page_is_no_join_link_but_webinars_are(self):
+        self.assertEqual(self.titles(self.event("Home page", transparency="transparent",
+                                                description="Download the app at https://zoom.us/")), [])
+        for url in ("https://zoom.us/w/9812", "https://us06web.zoom.us/w/9812", "https://us06web.zoom.com/w/9812",
+                    "https://zoom.com/w/9812"):
+            with self.subTest(url=url):
+                self.assertEqual(self.titles(self.event("Webinar", transparency="transparent", location=url)),
+                                 ["Webinar"])
+
+    def test_video_entry_point_is_the_join_link(self):
+        conference = {"entryPoints": [{"uri": "https://meet.google.com/abc-defg-hij", "entryPointType": "video"}]}
+        oauth = FakeOAuth(answer={"items": [self.event("Sync", conferenceData=conference,
+                                                       description="Notes: https://zoom.us/j/999")]})
+        events = CalendarMeetings(oauth=lambda: oauth).for_day(date(2026, 11, 26))
+        self.assertEqual(events[0]["link"], "https://meet.google.com/abc-defg-hij")
+
+    def test_out_of_office_is_dropped(self):
+        self.assertEqual(self.titles(self.event("Away", eventType="outOfOffice"),
+                                     self.event("Focus", eventType="focusTime")), [])
+
+    def test_normal_event_stays(self):
+        self.assertEqual(self.titles(self.event("Review", eventType="default"), self.event("Sync")), ["Review", "Sync"])
+
+    def test_fields_ask_for_what_the_rule_reads(self):
+        oauth = FakeOAuth(answer={"items": []})
+        CalendarMeetings(oauth=lambda: oauth).for_day(date(2026, 11, 26))
+        fields = oauth.calls[0][3]["fields"]
+        for name in ("transparency", "eventType", "conferenceData(entryPoints(uri,entryPointType))"):
+            self.assertIn(name, fields)
+
+
 class NamedProfileCalendarTests(unittest.TestCase):
     """MEETONTRACK-186: a chosen gws profile is read through its own wrapper, as Google context is."""
 

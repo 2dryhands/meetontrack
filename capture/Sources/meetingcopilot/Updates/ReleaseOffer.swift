@@ -77,12 +77,38 @@ struct ReleaseOffer: Equatable {
 @MainActor
 final class DeliveryAttention {
     private let server: LocalServer
-    private let show: (String?) -> Void
+    private let show: (String?, String?) -> Void
     private var timer: Timer?
 
-    init(server: LocalServer = .shared, show: @escaping (String?) -> Void) {
+    /// `show` gets the menu line and, when a report waits for the person, the
+    /// assistant query that opens it (MEETONTRACK-211).
+    init(server: LocalServer = .shared, show: @escaping (String?, String?) -> Void) {
         self.server = server
         self.show = show
+    }
+
+    /// Reports blocked by a sign-in or a CRM choice, one per meeting, in a
+    /// stable order. Not listed as undelivered yet, but they will not go out.
+    nonisolated static func blocked(delivery: [String: Any]) -> [[String: Any]] {
+        let channels = (delivery["channels"] as? [String: Any]) ?? [:]
+        var seen = Set<String>()
+        return channels.keys.sorted().flatMap { key in
+            ((channels[key] as? [String: Any])?["issues"] as? [[String: Any]] ?? []).filter {
+                ["auth_required", "needs_choice"].contains($0["reason"] as? String ?? "")
+                    && ($0["meeting_id"] as? String).map { seen.insert($0).inserted } == true
+            }
+        }
+    }
+
+    /// The assistant page query for the first blocked meeting: its report with
+    /// the CRM choice in view, or the sign-in in the delivery settings.
+    nonisolated static func link(delivery: [String: Any]) -> String? {
+        guard let first = blocked(delivery: delivery).first,
+              let id = first["meeting_id"] as? String else { return nil }
+        var components = URLComponents()
+        components.queryItems = [URLQueryItem(name: "meeting", value: id),
+                                 URLQueryItem(name: "reason", value: first["reason"] as? String)]
+        return components.percentEncodedQuery
     }
 
     /// One line for the menu, or nil when everything went out.
@@ -90,29 +116,27 @@ final class DeliveryAttention {
         let undelivered = delivery["undelivered"] as? [[String: Any]] ?? []
         let unsent = undelivered.count
         let stuck = (delivery["stuck_recordings"] as? [Any])?.count ?? 0
-        // A sign-in or a choice the person must make blocks sending without
-        // being listed as undelivered yet.
-        let blocked = Set(((delivery["channels"] as? [String: Any]) ?? [:]).values.flatMap {
-            (($0 as? [String: Any])?["issues"] as? [[String: Any]] ?? []).compactMap {
-                ["auth_required", "needs_choice"].contains($0["reason"] as? String ?? "")
-                    ? $0["meeting_id"] as? String : nil
-            }
-        }).count
-        if blocked > 0 {
-            return localised("Reports wait for you: \(blocked)", "Отчеты ждут вашего действия: \(blocked)")
+        let blocked = blocked(delivery: delivery)
+        if !blocked.isEmpty {
+            return localised("Report waits for you: ", "Отчет ждет вашего действия: ") + named(blocked)
         }
         if unsent > 0 {
             // Which report, never a bare count (MEETONTRACK-189 step 7).
-            let title = undelivered.lazy.compactMap { $0["title"] as? String }.first { !$0.isEmpty }
-            let first = title.map { localised("“\($0)”", "«\($0)»") } ?? localised("a meeting", "встреча")
-            let more = unsent > 1 ? localised(" and \(unsent - 1) more", " и еще \(unsent - 1)") : ""
-            return localised("Not sent: ", "Не отправлены: ") + first + more
+            return localised("Not sent: ", "Не отправлены: ") + named(undelivered)
         }
         if stuck > 0 {
             return localised("A recording was cut off; open the assistant",
                              "Запись прервалась, откройте помощник")
         }
         return nil
+    }
+
+    /// "«First title» and N more" for a list of meetings.
+    nonisolated private static func named(_ meetings: [[String: Any]]) -> String {
+        let title = meetings.lazy.compactMap { $0["title"] as? String }.first { !$0.isEmpty }
+        let first = title.map { localised("“\($0)”", "«\($0)»") } ?? localised("a meeting", "встреча")
+        let more = meetings.count > 1 ? localised(" and \(meetings.count - 1) more", " и еще \(meetings.count - 1)") : ""
+        return first + more
     }
 
     func start() {
@@ -136,7 +160,7 @@ final class DeliveryAttention {
                   (response as? HTTPURLResponse)?.statusCode == 200,
                   let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let delivery = value["delivery"] as? [String: Any] else { return }
-            show(Self.line(delivery: delivery))
+            show(Self.line(delivery: delivery), Self.link(delivery: delivery))
         }
     }
 }

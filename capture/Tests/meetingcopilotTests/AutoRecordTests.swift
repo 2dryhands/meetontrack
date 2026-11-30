@@ -316,6 +316,15 @@ struct NoCallAudioStopTests {
         #expect(CalendarWatcher.conferenceMarkers.contains { "https://us05web.zoom.com/j/8812".contains($0) })
     }
 
+    @Test("An event marked free with no call link is not a call; with a link it is (MEETONTRACK-212)")
+    func testFreeEventWithoutLinkIsNotACall() {
+        // A recurring home visit booked by someone else: other people, free, no link.
+        #expect(!CalendarWatcher.looksLikeCall(hasOthers: true, text: "Home visit", free: true))
+        #expect(CalendarWatcher.looksLikeCall(hasOthers: true, text: "https://meet.google.com/abc-defg-hij", free: true))
+        #expect(CalendarWatcher.looksLikeCall(hasOthers: true, text: "Office", free: false))
+        #expect(!CalendarWatcher.looksLikeCall(hasOthers: false, text: "Dentist", free: false))
+    }
+
     @Test("A call the person chose not to record does not start on its own")
     @MainActor
     func testSkippedCallDoesNotAutoStart() {

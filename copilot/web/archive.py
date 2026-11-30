@@ -237,6 +237,9 @@ class MeetingArchive:
         )
         # ponytail: names cached for the process lifetime; a rename shows after restart.
         self._delivery_labels: dict[str, dict] = {}
+        # A rename bumps the meeting's version, so a label read before it is never cached over the new title.
+        self._delivery_label_versions: dict[str, int] = {}
+        self._delivery_label_lock = threading.Lock()
         # Visual speaker names for a meeting that is no longer the live one.
         self.transcript_annotator = transcript_annotator or (lambda snapshot: snapshot)
         # A meeting whose lost live analysis is being rebuilt (MEETONTRACK-107) is
@@ -1012,6 +1015,7 @@ class MeetingArchive:
             path = self.archive_root / meeting_id / "library.json"
             preferences = _json(path, {})
             _atomic_json(path, {**preferences, "title": title})
+            self._forget_delivery_label(meeting_id)  # The menu bar names it by the new title.
             return self.detail(meeting_id)
 
     @staticmethod
@@ -1674,6 +1678,10 @@ class MeetingArchive:
         uncertain: set[str] = set()
         missing: set[str] = set()
         for channel, item in health["channels"].items():
+            # A sign-in or a CRM choice names its meeting, so the menu bar can say which (MEETONTRACK-211).
+            item["issues"] = [{**issue, **self._delivery_label(issue["meeting_id"])}
+                              if issue["reason"] in {"auth_required", "needs_choice"} else issue
+                              for issue in item["issues"]]
             for issue in item["issues"]:
                 if issue["reason"] in {"retry_expired", "outcome_unknown", "report_missing"}:
                     undelivered.setdefault(issue["meeting_id"], []).append(retry_names[channel])
@@ -1791,11 +1799,22 @@ class MeetingArchive:
                 _atomic_json(path, repaired)
 
     def _delivery_label(self, meeting_id: str) -> dict:
-        if meeting_id not in self._delivery_labels:
-            detail = self.detail(meeting_id) or {}
-            self._delivery_labels[meeting_id] = {"title": str(detail.get("title") or ""),
-                                                 "started_at": str(detail.get("started_at") or "")}
-        return self._delivery_labels[meeting_id]
+        with self._delivery_label_lock:
+            label = self._delivery_labels.get(meeting_id)
+            version = self._delivery_label_versions.get(meeting_id, 0)
+        if label is not None:
+            return label
+        detail = self.detail(meeting_id) or {}
+        label = {"title": str(detail.get("title") or ""), "started_at": str(detail.get("started_at") or "")}
+        with self._delivery_label_lock:
+            if self._delivery_label_versions.get(meeting_id, 0) == version:
+                self._delivery_labels[meeting_id] = label
+        return label
+
+    def _forget_delivery_label(self, meeting_id: str) -> None:
+        with self._delivery_label_lock:
+            self._delivery_label_versions[meeting_id] = self._delivery_label_versions.get(meeting_id, 0) + 1
+            self._delivery_labels.pop(meeting_id, None)
 
     def check_delivery_health(self) -> dict:
         self.repair_report_states()
