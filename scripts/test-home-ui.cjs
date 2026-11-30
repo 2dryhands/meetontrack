@@ -335,8 +335,12 @@ const checks = {
     assert.doesNotMatch(await page.locator('#home').innerText(), /Подключить почту|Connect mail|пока ничего нет|Nothing about this contact/);
 
     const agenda = page.api.fixture.agenda;
-    const crm = { kind: 'crm', label: 'crm.example.org' };
+    const crm = { kind: 'crm', label: 'crm.example.org', id: 'https://crm.example.org' };
     const folder = { kind: 'folder', path: '/Users/example/kb' };
+    const notes = { kind: 'folder', path: '/Users/example/notes' };
+    const wire = target => (target.kind === 'crm' ? { kind: 'crm', id: target.id } : { kind: target.kind, path: target.path });
+    const lastPost = () => page.api.posts.filter(post => post.path === '/api/contacts').at(-1).body;
+    const hasAdd = () => row.locator('.actions button', { hasText: add }).count();
     agenda.contact_targets = [crm, folder];
     await page.evaluate(() => refreshAgenda());
     await row.locator('.actions button', { hasText: add }).waitFor();
@@ -348,47 +352,46 @@ const checks = {
       ? ['CRM crm.example.org, с компанией по домену почты', 'Папка /Users/example/kb, карточкой как у остальных контактов']
       : ['CRM crm.example.org, with their company by e-mail domain', 'Folder /Users/example/kb, as a card like the other contacts there']);
     await dialog.locator('input[type="text"]').fill('Nina Example');
-    // The CRM worked, the folder failed: both stay listed with their outcome; the retry writes to the folder only.
-    page.api.responses['/api/contacts'] = { status: 200, json: { ok: true, results: {
+    // Another folder got connected after the dialog opened: the server refuses, the dialog shows it and asks again.
+    agenda.contact_targets = [crm, notes];
+    page.api.responses['/api/contacts'] = { status: 409, json: { ok: false, error: 'destinations_changed' } };
+    await dialog.locator('button.primary-button').click();
+    await dialog.locator('[role="alert"]').filter({ hasText: /Подключения изменились|What is connected has changed/ }).waitFor();
+    assert.deepEqual(lastPost().destinations, [crm, folder].map(wire), 'the CRM is sent by its workspace URL');
+    assert.match((await dialog.locator('.contact-destinations li').allInnerTexts())[1], /\/Users\/example\/notes/);
+    // The CRM worked, the folder failed: both stay listed with their outcome.
+    page.api.responses['/api/contacts'] = { status: 200, json: { ok: true, memo_refresh: 'started', results: {
       crm: { created: ['nina@example.org'], existing: [] }, folder: { error: 'folder_unavailable' } } } };
     await dialog.locator('button.primary-button').click();
     await dialog.locator('.contact-failed').waitFor();
-    const sent = page.api.posts.filter(post => post.path === '/api/contacts');
-    assert.deepEqual(sent.at(-1).body, { event_id: 'evt-invite', people: [{ email: 'nina@example.org', name: 'Nina Example' }],
-      destinations: [crm, folder].map(({ kind, path }) => (path ? { kind, path } : { kind })) });
+    assert.deepEqual(lastPost(), { event_id: 'evt-invite', people: [{ email: 'nina@example.org', name: 'Nina Example' }],
+      destinations: [crm, notes].map(wire), only: [crm, notes].map(wire) });
     assert.deepEqual(await dialog.locator('.contact-destinations li span[class^="contact-"]').allInnerTexts(),
       lang === 'ru' ? ['добавлено', 'не получилось'] : ['added', 'failed']);
     assert.equal(await dialog.locator('[role="alert"]').innerText(), lang === 'ru'
       ? 'Добавилось не везде. Повторить можно только там, где не получилось.' : 'Not added everywhere. You can retry only where it failed.');
     assert.equal(await dialog.locator('button.primary-button').innerText(), lang === 'ru' ? 'Повторить' : 'Retry');
-    // Closed with the folder still failed: Add contact stays on the row, also once the memo is no longer the invite's.
+    // Closed with the folder still missing: Add contact stays, also once the memo is no longer the invite's.
     await dialog.locator('button.quiet-button').click();
     agenda.meetings[0].memo = { ...agenda.meetings[0].memo, from_invite: false };
     await page.evaluate(() => refreshAgenda());
     assert.deepEqual(await actions(), [add, join]);
-    await row.locator('.actions button', { hasText: add }).click();
-    assert.equal(await dialog.locator('button.primary-button').innerText(), lang === 'ru' ? 'Повторить' : 'Retry');
-    page.api.responses['/api/contacts'] = { status: 200, json: { ok: true, results: { folder: { written: ['contacts/nina.md'] } } } };
-    await dialog.locator('button.primary-button').click();
-    await dialog.waitFor({ state: 'detached' });
-    assert.deepEqual(page.api.posts.filter(post => post.path === '/api/contacts').at(-1).body.only, ['folder']);
-    await page.waitForFunction(add => ![...document.querySelectorAll('#home .row.next .actions button')]
-      .some(node => node.textContent === add), add);
-    assert.deepEqual(await actions(), [join], 'every confirmed destination done: Add contact gone with the invite memo');
-
-    // What is connected changed after the dialog opened: the server refuses, the dialog shows the new list and asks again.
-    agenda.meetings[0].memo = { ...agenda.meetings[0].memo, from_invite: true };
+    // The folder is disconnected: nothing is left to retry, so no Add contact; connected again, it is back.
+    agenda.contact_targets = [crm];
+    await page.evaluate(() => refreshAgenda());
+    assert.equal(await hasAdd(), 0, 'no retry stuck on a destination that is gone');
+    agenda.contact_targets = [crm, notes];
     await page.evaluate(() => refreshAgenda());
     await row.locator('.actions button', { hasText: add }).click();
-    agenda.contact_targets = [folder];
-    page.api.responses['/api/contacts'] = { status: 409, json: { ok: false, error: 'destinations_changed' } };
-    await dialog.locator('button.primary-button').click();
-    await dialog.locator('[role="alert"]').filter({ hasText: /Подключения изменились|What is connected has changed/ }).waitFor();
-    assert.equal(await dialog.locator('.contact-destinations li').count(), 1);
-    page.api.responses['/api/contacts'] = { status: 200, json: { ok: true, results: { folder: { written: ['contacts/nina.md'] } } } };
+    assert.equal(await dialog.locator('button.primary-button').innerText(), lang === 'ru' ? 'Повторить' : 'Retry');
+    page.api.responses['/api/contacts'] = { status: 200, json: { ok: true, memo_refresh: 'started', results: {
+      folder: { written: ['contacts/nina.md'] } } } };
     await dialog.locator('button.primary-button').click();
     await dialog.waitFor({ state: 'detached' });
-    assert.deepEqual(page.api.posts.filter(post => post.path === '/api/contacts').at(-1).body.destinations, [folder]);
+    assert.deepEqual(lastPost().only, [wire(notes)], 'the retry writes only where the invitee is missing');
+    await page.waitForFunction(add => ![...document.querySelectorAll('#home .row.next .actions button')]
+      .some(node => node.textContent === add), add);
+    assert.deepEqual(await actions(), [join], 'every invitee in every destination: Add contact gone with the invite memo');
     delete page.api.responses['/api/contacts'];
   },
   async failed(page, lang) {

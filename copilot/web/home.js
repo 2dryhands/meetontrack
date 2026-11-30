@@ -289,12 +289,19 @@ const homeMarks = (memoView, line) => {
   return marks ? [" ", textNode("span", "marks", marks)] : [];
 };
 
-// Add contact (MEETONTRACK-213): one dialog names where the invite's outside people go (the CRM, a folder path) and
-// lets the names be edited; the server writes only to the destinations shown and refuses (409) when what is connected
-// changed meanwhile, then the dialog shows the new ones and asks again. A destination that failed stays listed as
-// failed and is the only one a retry writes to; Add contact stays on the row until every confirmed one succeeded.
-const homeContactFailed = new Map(); // event id -> kinds of confirmed destinations that failed
-const homeContactKey = target => `${target.kind}|${target.path || ""}`;
+// Add contact (MEETONTRACK-213): one dialog names where the invite's outside people go (the CRM by its address, a
+// folder by its path) and lets the names be edited; the server writes only to the destinations shown and refuses
+// (409) when what is connected changed meanwhile, then the dialog shows the new ones and asks again. What is done is
+// kept per invitee and destination: a retry writes only where someone is still missing, a destination no longer
+// connected drops out, and Add contact stays on the row while an invitee is missing from a connected destination,
+// also once the memo was written again.
+const homeContactDone = new Map(); // event id -> Set of "destination key|e-mail" written
+const homeContactFailed = new Map(); // event id -> Set of destination keys whose last write failed
+const homeContactKey = target => `${target.kind}|${target.kind === "crm" ? target.id || "" : target.path || ""}`;
+const homeContactWire = target => (target.kind === "crm" ? { kind: "crm", id: target.id } : { kind: target.kind, path: target.path });
+const homeContactMissing = (meeting, targets) => (meeting.contact_people || []).flatMap(person => targets
+  .filter(target => !homeContactDone.get(meeting.event_id)?.has(`${homeContactKey(target)}|${person.email}`))
+  .map(target => ({ target, email: person.email })));
 
 function homeAddContact(meeting, opener) {
   const dialog = document.createElement("dialog");
@@ -304,25 +311,29 @@ function homeAddContact(meeting, opener) {
   dialog.setAttribute("aria-labelledby", heading.id);
   const list = textNode("ul", "contact-destinations", "");
   dialog.append(heading, textNode("p", "", t("home.add_contact_to")), list);
+  const event = meeting.event_id;
+  if (!homeContactDone.has(event)) homeContactDone.set(event, new Set());
+  const done = homeContactDone.get(event);
   let targets = [];
-  const status = new Map(); // kind -> "done" | "failed"
   const showTargets = () => {
     targets = window.agendaData?.contact_targets || [];
+    const failed = homeContactFailed.get(event) || new Set();
+    // A destination that is no longer connected is no longer retried.
+    for (const key of failed) if (!targets.some(target => homeContactKey(target) === key)) failed.delete(key);
     list.replaceChildren(...targets.map(target => {
       const item = homeBreakable("li", "", t(`home.contact_dest.${target.kind}`, { label: target.label || "", path: target.path || "" }));
       item.dataset.kind = target.kind;
-      if (status.has(target.kind)) item.append(" ", textNode("span", `contact-${status.get(target.kind)}`,
-        t(status.get(target.kind) === "done" ? "home.contact_done" : "home.contact_failed")));
+      const key = homeContactKey(target);
+      const state = failed.has(key) ? "failed"
+        : meeting.contact_people.every(person => done.has(`${key}|${person.email}`)) ? "done" : "";
+      if (state) item.append(" ", textNode("span", `contact-${state}`, t(state === "done" ? "home.contact_done" : "home.contact_failed")));
       return item;
     }));
   };
-  for (const kind of homeContactFailed.get(meeting.event_id) || []) status.set(kind, "failed");
-  for (const target of window.agendaData?.contact_targets || []) {
-    if (status.size && !status.has(target.kind)) status.set(target.kind, "done");
-  }
   showTargets();
   const rows = meeting.contact_people.map(person => {
-    const box = Object.assign(document.createElement("input"), { type: "checkbox", checked: true });
+    const missing = targets.some(target => !done.has(`${homeContactKey(target)}|${person.email}`));
+    const box = Object.assign(document.createElement("input"), { type: "checkbox", checked: missing });
     const label = document.createElement("label");
     label.append(box, " ", homeBreakable("span", "", person.email));
     const name = Object.assign(document.createElement("input"), { type: "text", value: person.name || "", maxLength: 200 });
@@ -334,37 +345,43 @@ function homeAddContact(meeting, opener) {
   error.setAttribute("role", "alert");
   const buttons = textNode("div", "meeting-boundary-actions", "");
   const cancel = textNode("button", "quiet-button", t("meeting.cancel"));
-  const failedKinds = () => [...status].filter(([, value]) => value === "failed").map(([kind]) => kind);
-  const confirm = textNode("button", "primary-button", t(failedKinds().length ? "home.add_contact_retry" : "home.add_contact_confirm"));
+  const confirm = textNode("button", "primary-button", t(done.size ? "home.add_contact_retry" : "home.add_contact_confirm"));
   cancel.type = confirm.type = "button";
   cancel.addEventListener("click", () => dialog.close());
   confirm.addEventListener("click", async () => {
-    const people = rows.filter(row => row.box.checked).map(row => ({ email: row.email, name: row.name.value.trim() }));
-    if (!people.length) return dialog.close();
-    const retry = failedKinds();
+    const chosen = rows.filter(row => row.box.checked);
+    // Only where one of the chosen people is still missing.
+    const where = targets.filter(target => chosen.some(row => !done.has(`${homeContactKey(target)}|${row.email}`)));
+    if (!chosen.length || !where.length) return dialog.close();
     confirm.disabled = true;
     error.textContent = "";
     try {
-      const { results } = await post("/api/contacts", { event_id: meeting.event_id, people,
-        destinations: targets.map(({ kind, path }) => (path ? { kind, path } : { kind })), ...(retry.length ? { only: retry } : {}) });
-      for (const [kind, result] of Object.entries(results || {})) status.set(kind, result.error ? "failed" : "done");
-      const failed = failedKinds();
-      if (failed.length) homeContactFailed.set(meeting.event_id, failed);
-      else homeContactFailed.delete(meeting.event_id);
-      if (!failed.length) dialog.close();
-      else {
-        showTargets();
+      const { results } = await post("/api/contacts", { event_id: event,
+        people: chosen.map(row => ({ email: row.email, name: row.name.value.trim() })),
+        destinations: targets.map(homeContactWire), only: where.map(homeContactWire) });
+      const failed = homeContactFailed.get(event) || new Set();
+      for (const target of where) {
+        const result = (results || {})[target.kind];
+        const key = homeContactKey(target);
+        if (result && !result.error) {
+          chosen.forEach(row => done.add(`${key}|${row.email}`));
+          failed.delete(key);
+        } else failed.add(key);
+      }
+      if (failed.size) homeContactFailed.set(event, failed);
+      else homeContactFailed.delete(event);
+      showTargets();
+      if (!failed.size && !homeContactMissing(meeting, targets).some(item => chosen.some(row => row.email === item.email))) {
+        dialog.close();
+      } else {
         error.textContent = t("home.add_contact_partial");
         confirm.textContent = t("home.add_contact_retry");
       }
       await refreshAgenda();
     } catch (failure) {
       if (failure.status === 409) {  // destinations changed: show what is connected now and ask again
-        status.clear();
-        homeContactFailed.delete(meeting.event_id);
         await refreshAgenda().catch(() => {});
         showTargets();
-        confirm.textContent = t("home.add_contact_confirm");
         error.textContent = t("home.add_contact_changed");
         if (!targets.length) dialog.close();
       } else error.textContent = t("home.add_contact_failed");
@@ -465,7 +482,8 @@ function homeRow(meeting, { next, now, supported, id, recording, stale, problem,
 
   // Written from the invite alone (or a confirmed destination failed): the people can be added where the person keeps
   // contacts, only when somewhere is connected.
-  if ((memo.from_invite && memo.state === "ready" || homeContactFailed.has(meeting.event_id)) && meeting.event_id
+  if ((memo.from_invite && memo.state === "ready"
+      || homeContactDone.has(meeting.event_id) && homeContactMissing(meeting, contacts || []).length) && meeting.event_id
       && contacts?.length && meeting.contact_people?.length) {
     actions.append(homeButton(t("home.add_contact"), "ql", `${key}|contact`, event => homeAddContact(meeting, event.currentTarget)));
   }
@@ -527,7 +545,8 @@ function renderHome(agenda, state, now = Date.now()) {
   const problem = homeProblem(state, agenda, now);
   const signature = JSON.stringify([uiLanguage, new Date(now).toDateString(), Boolean(agenda), failed, agenda?.calendar_state,
     stale && window.agendaLoadedAt, problem, meetings, unscheduled, agenda?.skip_recording_supported, [...homeErrors], recording, agenda?.failed_days,
-    agenda?.contact_targets, [...homeContactFailed]]);
+    agenda?.contact_targets, [...homeContactDone].map(([key, done]) => [key, [...done]]),
+    [...homeContactFailed].map(([key, failed]) => [key, [...failed]])]);
   if (signature === homeSignature) {
     // Same rows: only the time left changes, in place, so focus, scroll and an open memo stay.
     const soon = home.querySelector(".soon");

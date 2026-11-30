@@ -293,8 +293,13 @@ class SourceTests(unittest.TestCase):
         self.assertEqual([s["label"] for s in sources], ["/f/a.md:3", "/f/c.md:1"])
         self.assertEqual(sources[0], {"kind": "folder", "label": "/f/a.md:3", "text": "Pilot notes for Anna Petrova"})
         # An event with neither a name nor a company keeps every hit, up to the limit.
-        loose = {**WORDS, "names": [], "company": ""}
+        loose = {**WORDS, "names": [], "company": "", "emails": []}
         self.assertEqual(len(folder_sources(hits * 3, loose)), 4)
+        # E-mail only: a hit needs that whole address (joanna@ is not anna@).
+        only_email = {**loose, "emails": ["anna@example-llc.com"]}
+        lines = [{"path": "/kb/a.md", "line": 1, "text": "- <joanna@example-llc.com>"},
+                 {"path": "/kb/b.md", "line": 2, "text": "Wrote to anna@example-llc.com."}]
+        self.assertEqual([s["label"] for s in folder_sources([*hits, *lines], only_email)], ["/kb/b.md:2"])
         # A contact card added from the invite (MEETONTRACK-213) names the person by e-mail only.
         card = {"path": "/kb/contacts/anna.md", "line": 3, "text": "- <Anna@Example-LLC.com>"}
         self.assertEqual([s["label"] for s in folder_sources([*hits, card], WORDS)],

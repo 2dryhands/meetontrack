@@ -1,56 +1,75 @@
 """Add contact (MEETONTRACK-213): the outside people of an invite, written to the connected CRM and/or a contact
-card in a connected knowledge-base folder, in that folder's own layout. Never a fixed repository structure."""
+card in a connected knowledge-base folder, in that folder's own layout. Never a fixed repository structure.
+Folder rules as in docs/CONTEXT_SOURCES.md: hidden entries, generated directories and symlinks are never followed,
+discovery is bounded by directory entries and time, and nothing is read or written outside the connected folder."""
 from __future__ import annotations
 
 import os
 import re
+import time
 from collections import Counter
 from pathlib import Path
 
 # The name of a directory that collects contacts (an optional "01-" style prefix allowed); an entry inside it is
-# anything else, so clients/acme-company/ is an entry of clients/. ponytail: a word list, a folder with other
-# names falls back to contacts/.
+# anything else, so clients/acme-company/ is an entry of clients/. The connected folder itself may be the collection.
+# ponytail: a word list, a folder with other names falls back to contacts/.
 COLLECTION = re.compile(r"[\d\W_]*(?:contacts?|clients?|customers?|compan(?:y|ies)|accounts?|people|persons?|leads?"
                         r"|partners?|crm|контакты|клиенты|компании|заказчики|люди|партнеры|лиды)", re.I)
 # Of those, the ones keyed by company rather than by person.
 COMPANY_DIR = re.compile(r"client|customer|compan|account|клиент|компан|заказчик", re.I)
 MARKDOWN = {".md", ".markdown"}
 SKIPPED = {"node_modules", "vendor", "build", "dist", "__pycache__", "Library", "AppData"}
-FALLBACK = {"base": ("contacts",), "per": "file", "name": "", "key": "person"}
+MAX_ENTRIES, MAX_SECONDS = 2000, 3  # as the folder search (local_context.LocalContext)
+FALLBACK = {"base": ("contacts",), "per": "file", "name": "", "ext": ".md", "key": "person"}
+# A line of a company card that says which company it is: "Domain: x", "Company: Name (x)", front matter "website: x".
+IDENTITY = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?(?:domain|website|site|web|url|e-?mail|company|компания|домен|сайт"
+                      r"|почта)(?:\*\*)?\s*[:=](.*)$", re.I | re.M)
 CARD_TEXT = {
     "en": {"company": "Company", "people": "People", "added": "Added by MeetOnTrack from the invite «{title}», {date}."},
     "ru": {"company": "Компания", "people": "Люди", "added": "Добавлено MeetOnTrack из приглашения «{title}», {date}."}}
 
 
-def targets(crm: str | None, folder: str | None) -> list[dict]:
-    """Where Add contact writes, as the dialog names them: the CRM (its address), a folder (its path), both, or
-    nowhere (then there is no button)."""
-    return [{"kind": "crm", "label": crm}] * (crm is not None) + [{"kind": "folder", "path": folder}] * bool(folder)
+def targets(crm: dict | None, folder: str | None) -> list[dict]:
+    """Where Add contact writes, as the dialog names them: the CRM (its address, `id` its workspace URL), a folder
+    (its path), both, or nowhere (then there is no button)."""
+    return ([{"kind": "crm", **crm}] if crm else []) + ([{"kind": "folder", "path": folder}] if folder else [])
 
 
-def layout(root: Path, limit: int = 3000) -> dict | None:
+def destination_key(item: object) -> tuple[str, str]:
+    """A destination's identity: the CRM by its workspace URL, a folder by its path."""
+    if not isinstance(item, dict):
+        return "", ""
+    return str(item.get("kind") or ""), str(item.get("id") if item.get("kind") == "crm" else item.get("path") or "")
+
+
+def layout(root: Path) -> dict | None:
     """How the folder already keeps contact cards: under `base` (a collection directory such as clients/ or
-    contacts/), one Markdown file per entry (`per` "file") or one directory per entry holding the file `name`
-    (`per` "dir"), keyed by person or company. None when the folder holds no such cards."""
+    contacts/, or the folder itself when it is named so), one Markdown file per entry (`per` "file", extension `ext`)
+    or one directory per entry holding the file `name` (`per` "dir"), keyed by person or company. None when the
+    folder holds no such cards (or none were seen within the entry and time budget)."""
     shapes: Counter = Counter()
-    seen = 0
+    seen, started = 0, time.monotonic()
     for directory, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIPPED)
-        seen += len(files)
-        if seen > limit:
+        seen += len(dirs) + len(files)
+        if seen > MAX_ENTRIES or time.monotonic() - started > MAX_SECONDS:
             break
-        parts = Path(directory).relative_to(root).parts
-        marks = [n for n, part in enumerate(parts) if COLLECTION.fullmatch(part)]
-        if not marks or len(parts) - marks[-1] > 2:
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIPPED
+                         and not (Path(directory) / d).is_symlink())
+        full = (root.name, *Path(directory).relative_to(root).parts)
+        marks = [n for n, part in enumerate(full) if COLLECTION.fullmatch(part)]
+        if not marks or len(full) - marks[-1] > 2:
             continue
-        base, depth = parts[:marks[-1] + 1], len(parts) - marks[-1] - 1
+        mark = marks[-1]
+        base, depth = full[1:mark + 1], len(full) - mark - 1
         for name in files:
-            if Path(name).suffix.lower() in MARKDOWN and not name.startswith("."):
-                shapes[(base, "file", "") if depth == 0 else (base, "dir", name)] += 1
+            suffix = Path(name).suffix.lower()
+            if suffix in MARKDOWN and not name.startswith(".") and not (Path(directory) / name).is_symlink():
+                shapes[(base, full[mark], "file", "", suffix) if depth == 0 else (base, full[mark], "dir", name, "")] += 1
     if not shapes:
         return None
-    (base, per, name), _ = shapes.most_common(1)[0]
-    return {"base": base, "per": per, "name": name, "key": "company" if COMPANY_DIR.search(base[-1]) else "person"}
+    (base, collection, per, name, ext), _ = shapes.most_common(1)[0]
+    return {"base": base, "per": per, "name": name, "ext": ext,
+            "key": "company" if COMPANY_DIR.search(collection) else "person"}
 
 
 def pick_folder(paths: list[str]) -> str | None:
@@ -63,10 +82,27 @@ def slug(value: str) -> str:
     return re.sub(r"[^\w]+", "-", value.casefold()).strip("-_")[:80]
 
 
+def inside(root: Path, path: Path) -> bool:
+    """The path is inside the connected folder: no symlinked or hidden part on the way, and it resolves there."""
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        return False
+    current = root
+    for part in parts:
+        current = current / part
+        if part.startswith(".") or current.is_symlink():
+            return False
+    return path.resolve().is_relative_to(root)
+
+
 def _cards(root: Path, shape: dict) -> list[Path]:
     base = root.joinpath(*shape["base"])
-    found = base.glob(f"*/{shape['name']}") if shape["per"] == "dir" else base.glob("*.md")
-    return sorted(path for path in found if path.is_file() and not path.is_symlink())[:2000]
+    if not inside(root, base) or not base.is_dir():
+        return []
+    found = base.glob(f"*/{shape['name']}") if shape["per"] == "dir" else base.glob("*")
+    return sorted(path for path in found if path.suffix.lower() in MARKDOWN and path.is_file()
+                  and inside(root, path))[:MAX_ENTRIES]
 
 
 def _read(path: Path) -> str:
@@ -76,15 +112,24 @@ def _read(path: Path) -> str:
         return ""
 
 
-def _names(body: str, key: str) -> bool:
-    """The card text names this e-mail (or, for "@domain", an e-mail at that domain) as a whole address."""
+def _address(key: str) -> str:
+    """A whole e-mail address (or, for "@domain", any address at that domain) as a pattern."""
     before = "" if key.startswith("@") else r"(?<![\w.+-])"
-    return re.search(before + re.escape(key.casefold()) + r"(?![\w-]|\.\w)", body) is not None
+    return before + re.escape(key.casefold()) + r"(?![\w-]|\.\w)"
+
+
+def _owns(body: str, key: str) -> bool:
+    """The card is this key's: a person's card names the e-mail; a company card says its domain in an identity field
+    (Domain, Website, Company, E-mail...), not merely somewhere in its text."""
+    if not key.startswith("@"):
+        return re.search(_address(key), body) is not None
+    domain = re.escape(key[1:].casefold())
+    return any(re.search(r"(?<![\w.-])(?:www\.)?" + domain + r"(?![\w-]|\.\w)", value) for value in IDENTITY.findall(body))
 
 
 def write_cards(root: Path, shape: dict, people: list[dict], title: str, date: str, language: str = "en") -> list[str]:
     """One card per person keyed by e-mail (or per company keyed by e-mail domain when the folder keys by company).
-    The card that already names that key gets only the people it does not name yet; a new card never lands in
+    The card that is already that key's gets only the people it does not name yet; a new card never lands in
     someone else's file (a taken name gets -2, -3...). Returns the paths written, relative to the folder."""
     text = CARD_TEXT.get(language, CARD_TEXT["en"])
     groups: dict[str, list[dict]] = {}
@@ -96,10 +141,12 @@ def write_cards(root: Path, shape: dict, people: list[dict], title: str, date: s
     written = []
     for key, members in groups.items():
         lines = [f"- {p['name']} <{p['email']}>" if p["name"] else f"- <{p['email']}>" for p in members]
-        own = next((path for path, body in cards.items() if _names(body, key)), None)
+        own = next((path for path, body in cards.items() if _owns(body, key)), None)
         if own is not None:
-            new = [line for line, p in zip(lines, members) if not _names(cards[own], p["email"])]
+            new = [line for line, p in zip(lines, members) if not re.search(_address(p["email"]), cards[own])]
             if not new:
+                continue
+            if not inside(root, own):  # checked again right before the write
                 continue
             with own.open("a", encoding="utf-8") as file:
                 file.write("\n" + "\n".join(new) + "\n")
@@ -111,12 +158,15 @@ def write_cards(root: Path, shape: dict, people: list[dict], title: str, date: s
         name = slug(heading) or slug(members[0]["email"]) or "contact"
         for number in range(1, 100):
             entry = name if number == 1 else f"{name}-{number}"
-            path = root.joinpath(*shape["base"], *((entry, shape["name"]) if shape["per"] == "dir" else (entry + ".md",)))
-            if not path.exists() and not (shape["per"] == "dir" and path.parent.exists()):
+            path = root.joinpath(*shape["base"], *((entry, shape["name"]) if shape["per"] == "dir"
+                                                   else (entry + (shape.get("ext") or ".md"),)))
+            if not os.path.lexists(path) and not (shape["per"] == "dir" and os.path.lexists(path.parent)):
                 break
         else:
             continue
-        if not path.resolve().is_relative_to(root):
+        # The deepest part that exists already must be inside: mkdir never creates through a symlinked ancestor.
+        existing = next(parent for parent in path.parents if os.path.lexists(parent))
+        if not inside(root, existing) or not inside(root, path):
             continue
         body = [f"# {heading}", ""]
         if company:
@@ -125,6 +175,8 @@ def write_cards(root: Path, shape: dict, people: list[dict], title: str, date: s
             body += [f"{text['company']}: {members[0]['company']} ({members[0]['domain']})", ""]
         body += [*lines, "", text["added"].format(title=title, date=date), ""]
         path.parent.mkdir(parents=True, exist_ok=True)
+        if not inside(root, path.parent):
+            continue
         with path.open("x", encoding="utf-8") as file:  # never over a card created meanwhile
             file.write("\n".join(body))
         cards[path] = "\n".join(body).casefold()

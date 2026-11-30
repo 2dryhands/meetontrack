@@ -2768,28 +2768,53 @@ def memo_language() -> str:
 MEMOS = MemoWriter(MEMOS_FILE, AI, memo_sources, memo_language)
 
 
-def crm_label() -> str | None:
-    """The CRM's address while the Twenty channel is on with a URL and a saved key (the key is not read); else None."""
+def crm_destination() -> dict | None:
+    """The CRM as Add contact names it while the Twenty channel is on with a URL and a saved key: its address and,
+    as its identity, the saved workspace URL (the key is not read); else None."""
     from delivery_settings import enabled
     settings = getattr(ARCHIVE, "delivery_settings", None)
     raw = settings.read() if settings is not None else {}
-    return urlsplit(str(raw.get("twenty_url") or "")).hostname or "Twenty" if enabled(raw, "twenty") else None
+    if not enabled(raw, "twenty"):
+        return None
+    url = str(raw.get("twenty_url") or "")
+    return {"label": urlsplit(url).hostname or "Twenty", "id": url}
 
 
-_CONTACT_FOLDER: list = [0.0, "", None]  # read time, folder generation, picked folder: Home polls the agenda
+# read time, folder generation, picked folder, a scan running: Home polls the agenda, so the pick (which walks the
+# folders, bounded like the folder search) is made off that path and kept for a minute.
+_CONTACT_FOLDER: list = [0.0, "", None, False]
+_CONTACT_LOCK = threading.Lock()
 
 
-def contact_folder() -> str | None:
-    """The connected folder Add contact writes to: the first that already keeps contacts, else the first one."""
+def _pick_contact_folder(generation: str) -> str | None:
+    picked = contact_cards.pick_folder([str(row.get("path") or "") for row in LOCAL_CONTEXT.snapshot()])
+    with _CONTACT_LOCK:
+        _CONTACT_FOLDER[:] = [time.monotonic(), generation, picked, False]
+    return picked
+
+
+def contact_folder(wait: bool = False) -> str | None:
+    """The connected folder Add contact writes to: the first that already keeps contacts, else the first one.
+    Without `wait` (the agenda) a stale pick is refreshed in the background and none is offered until it is made;
+    with `wait` (the write itself) it is made now."""
     generation = LOCAL_CONTEXT.generation()
-    if _CONTACT_FOLDER[1] != generation or time.monotonic() - _CONTACT_FOLDER[0] > 60:
-        picked = contact_cards.pick_folder([str(row.get("path") or "") for row in LOCAL_CONTEXT.snapshot()])
-        _CONTACT_FOLDER[:] = [time.monotonic(), generation, picked]
-    return _CONTACT_FOLDER[2]
+    with _CONTACT_LOCK:
+        fresh = _CONTACT_FOLDER[1] == generation and time.monotonic() - _CONTACT_FOLDER[0] <= 60
+        known = _CONTACT_FOLDER[2] if _CONTACT_FOLDER[1] == generation else None
+        start = not fresh and not wait and not _CONTACT_FOLDER[3]
+        if start:
+            _CONTACT_FOLDER[3] = True
+    if fresh:
+        return known
+    if wait:
+        return _pick_contact_folder(generation)
+    if start:
+        threading.Thread(target=_pick_contact_folder, args=(generation,), name="contact-folder", daemon=True).start()
+    return known
 
 
-def contact_targets() -> list[dict]:
-    return contact_cards.targets(crm_label(), contact_folder() if LOCAL_CONTEXT.snapshot() else None)
+def contact_targets(wait: bool = False) -> list[dict]:
+    return contact_cards.targets(crm_destination(), contact_folder(wait) if LOCAL_CONTEXT.snapshot() else None)
 
 
 class DestinationsChanged(ValueError):
@@ -2798,9 +2823,11 @@ class DestinationsChanged(ValueError):
 
 def add_contacts(payload: dict) -> dict:
     """Add contact (MEETONTRACK-213): the confirmed outside people of an upcoming meeting go to the destinations the
-    person confirmed in the dialog (the CRM, a folder path), only to those, and only while exactly those are still
-    connected; `only` retries some of them. The memo is then written again with the new records as sources. Only the
-    invite's own e-mails are accepted; the names are the ones the person confirmed."""
+    person confirmed in the dialog (the CRM by its workspace URL, a folder by its path), only to those, and only while
+    exactly those are still connected; `only` retries some of them. The CRM client checked against the confirmed
+    workspace is the one that writes. The memo is then written again with the new records as sources; a failure of
+    that refresh is reported apart from the writes. Only the invite's own e-mails are accepted; the names are the
+    ones the person confirmed."""
     event_id = payload.get("event_id")
     if not isinstance(event_id, str) or not 0 < len(event_id) <= 1024:
         raise ValueError("Send event_id: the calendar event of the people to add")
@@ -2817,37 +2844,51 @@ def add_contacts(payload: dict) -> dict:
                              "company": company, "domain": email.rpartition("@")[2] if company else ""}
     if not people:
         raise ValueError("no_people")
-    key = lambda item: (str(item.get("kind") or ""), str(item.get("path") or "")) if isinstance(item, dict) else ("", "")
-    current = contact_targets()
+    key = contact_cards.destination_key
+    current = {key(item) for item in contact_targets(wait=True)}
     confirmed = payload.get("destinations") if isinstance(payload.get("destinations"), list) else []
-    if not current or sorted(map(key, confirmed)) != sorted(map(key, current)):
+    if not current or sorted(map(key, confirmed)) != sorted(current):
         raise DestinationsChanged("destinations_changed")
     only = payload.get("only")
-    kinds = {kind for kind, _ in map(key, current)} & (set(only) if isinstance(only, list) else {"crm", "folder"})
-    result: dict[str, dict] = {}
-    if "crm" in kinds:
+    chosen = current & {key(item) for item in only} if isinstance(only, list) else current
+    client = None
+    if any(kind == "crm" for kind, _ in chosen):
         client = twenty_reader()
+        workspace = client.base.removesuffix("/rest") if client is not None else ""
         try:
-            if client is None:
-                raise twenty_crm.TwentyError("twenty_settings_required")
+            same = client is not None and workspace == twenty_crm.normalize_url(dict(chosen)["crm"])
+        except ValueError:
+            same = False
+        if not same:  # the key or the workspace changed after the dialog was shown
+            raise DestinationsChanged("destinations_changed")
+    result: dict[str, dict] = {}
+    if client is not None:
+        try:
             result["crm"] = twenty_crm.add_contacts(client, list(people.values()))
         except twenty_crm.TwentyError as error:
             result["crm"] = {"error": str(error)}
         TWENTY_CONTEXT.reset()  # a created company changes the cached name lists
-    if "folder" in kinds:
-        root = Path(next(path for kind, path in map(key, current) if kind == "folder"))
+    for kind, path in chosen:
+        if kind != "folder":
+            continue
+        root = Path(path)
         try:
             result["folder"] = {"written": contact_cards.write_cards(
                 root, contact_cards.layout(root) or contact_cards.FALLBACK, list(people.values()),
                 str(meeting.get("title") or ""), str(meeting.get("start") or "")[:10], memo_language())}
         except OSError:
             result["folder"] = {"error": "folder_unavailable"}
+    refresh = "skipped"
     if any("error" not in value for value in result.values()):
         try:
             MEMOS.rebuild(event_id, PLANS.agenda())
+            refresh = "started"
         except ValueError:  # it started meanwhile or got a file plan: nothing to write again
             pass
-    return {"results": result}
+        except Exception as error:  # the records are written: the memo refresh failing is reported, not a 500
+            print(f"contacts {event_id}: memo refresh failed {type(error).__name__}", flush=True)
+            refresh = "failed"
+    return {"results": result, "memo_refresh": refresh}
 
 
 def fact_source(raw: str) -> tuple[str, str | None]:

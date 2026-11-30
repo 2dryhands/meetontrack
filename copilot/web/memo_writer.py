@@ -92,9 +92,10 @@ def folder_sources(hits: list[dict], words: dict, limit: int = 4) -> list[dict]:
     from call_plan import _normal  # call_plan imports this module
     strong = [w for name in words["names"] for w in _normal(name).split() if len(w) >= 3]
     strong += [_normal(words["company"])] if words["company"] else []
-    emails = words.get("emails") or []
-    kept = [hit for hit in hits if not strong
-            or any(e in str(hit.get("text") or "").casefold() for e in emails)
+    # An e-mail counts only as a whole address (anna@x.com is not in joanna@x.com).
+    emails = [re.compile(r"(?<![\w.+-])" + re.escape(e.casefold()) + r"(?![\w-]|\.\w)") for e in words.get("emails") or []]
+    kept = [hit for hit in hits if not strong and not emails
+            or any(e.search(str(hit.get("text") or "").casefold()) for e in emails)
             or any(f" {w} " in f" {_normal(str(hit.get('text') or ''))} " for w in strong)]
     return [{"kind": "folder", "label": f"{hit.get('path')}:{hit.get('line')}"[:200],
              "text": str(hit.get("text") or "")[:1200]} for hit in kept[:limit]]
