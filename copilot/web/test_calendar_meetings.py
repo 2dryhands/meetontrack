@@ -181,6 +181,15 @@ class NotACallTests(unittest.TestCase):
         self.assertEqual(self.titles(self.event("Telemost", transparency="transparent",
                                                 location="https://telemost.360.yandex.ru/j/5512")), ["Telemost"])
 
+    def test_provider_home_page_is_no_join_link_but_webinars_are(self):
+        self.assertEqual(self.titles(self.event("Home page", transparency="transparent",
+                                                description="Download the app at https://zoom.us/")), [])
+        for url in ("https://zoom.us/w/9812", "https://us06web.zoom.us/w/9812", "https://us06web.zoom.com/w/9812",
+                    "https://zoom.com/w/9812"):
+            with self.subTest(url=url):
+                self.assertEqual(self.titles(self.event("Webinar", transparency="transparent", location=url)),
+                                 ["Webinar"])
+
     def test_video_entry_point_is_the_join_link(self):
         conference = {"entryPoints": [{"uri": "https://meet.google.com/abc-defg-hij", "entryPointType": "video"}]}
         oauth = FakeOAuth(answer={"items": [self.event("Sync", conferenceData=conference,

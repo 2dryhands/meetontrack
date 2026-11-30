@@ -20,7 +20,7 @@ CALL_LINK_HOSTS = (
     "gotomeeting.com", "meet.goto.com", "bluejeans.com", "chime.aws", "jazz.sber.ru",
 )
 CALL_ROUTE_RE = re.compile(
-    r"(?i)^(?:(?:[\w-]+\.)?zoom\.com/(?:j|wc|s|my)/"
+    r"(?i)^(?:(?:[\w-]+\.)?zoom\.com/(?:j|wc|s|my|w)/"
     r"|[\w-]+\.webex\.com/(?:meet/|join/|wbxmjs/|[^/]+/j\.php)"
     r"|[\w-]+\.ktalk\.ru/)"
 )

@@ -55,6 +55,21 @@ class MeetingLibraryTests(unittest.TestCase):
         self.archive.rename_meeting("example", "Integration pilot")
         self.assertEqual(self.archive._delivery_label("example")["title"], "Integration pilot")
 
+    def test_rename_during_a_label_read_does_not_cache_the_old_title(self):
+        real = self.archive.detail
+
+        renaming = []
+
+        def renamed_mid_read(meeting_id):
+            old = real(meeting_id)
+            if not renaming:  # The rename's own detail() reads go straight through.
+                renaming.append(True)
+                self.archive.rename_meeting("example", "Renamed meanwhile")
+            return old
+        with patch.object(self.archive, "detail", side_effect=renamed_mid_read):
+            self.assertEqual(self.archive._delivery_label("example")["title"], "Customer discussion")
+        self.assertEqual(self.archive._delivery_label("example")["title"], "Renamed meanwhile")
+
     def test_restart_without_translation_cache_keeps_archived_translation(self):
         # Live translations live only in memory; after a service restart (or with no
         # translation provider chosen) the re-saved snapshot lacks them.

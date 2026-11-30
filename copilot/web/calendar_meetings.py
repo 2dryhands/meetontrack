@@ -26,7 +26,8 @@ def join_link(text: str) -> str:
             parts = urlsplit(url)
         except ValueError:
             continue
-        if parts.hostname and call_link(parts.hostname, parts.path):
+        # A bare provider home page (https://zoom.us/) is not a join link: a call needs its own path.
+        if parts.hostname and parts.path.strip("/") and call_link(parts.hostname, parts.path):
             return url
     return ""
 
