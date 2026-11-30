@@ -46,7 +46,7 @@ class CalendarUnavailable(Exception):
 
 
 class CalendarMeetings:
-    """Cached, read-only calendar lookup; never stores event descriptions."""
+    """Cached, read-only calendar lookup; event descriptions stay in memory (an invite memo quotes one line)."""
 
     READ_SECONDS = 5  # like the gws timeout: the live-state poll waits on this read and gives up after 8 s
 
@@ -163,7 +163,8 @@ class CalendarMeetings:
             "timeMax": end.isoformat(), "singleEvents": True,
             "maxResults": 100,
             "fields": "items(id,summary,start,end,location,description,hangoutLink,transparency,eventType,"
-                      "conferenceData(entryPoints(uri,entryPointType)),attendees(email,displayName,self,resource))",
+                      "conferenceData(entryPoints(uri,entryPointType)),organizer(email,displayName,self),"
+                      "attendees(email,displayName,self,resource))",
         }
         events: list[dict] = []
         try:
@@ -199,11 +200,17 @@ class CalendarMeetings:
                     or join_link(" ".join(str(raw.get(k) or "") for k in ("hangoutLink", "location", "description")))
                 if not is_call(raw, has_link=bool(link)):
                     continue
+                organizer = raw.get("organizer") if isinstance(raw.get("organizer"), dict) else {}
                 events.append({
                     "id": str(raw.get("id") or "")[:1024],
                     "title": str(raw.get("summary") or "")[:250],
                     "start": event_start.isoformat(), "end": event_end.isoformat(),
                     "link": link,
+                    # In memory only: the memo of a call nobody's sources know is written from the invite (MEETONTRACK-213).
+                    "description": str(raw.get("description") or "")[:2000],
+                    "organizer": {"email": str(organizer.get("email") or "")[:200],
+                                  "name": str(organizer.get("displayName") or "")[:200],
+                                  "self": bool(organizer.get("self"))},
                     # Attendees as the calendar gives them (no response status or comments).
                     "attendees": [
                         {"email": str(person.get("email") or "")[:200],

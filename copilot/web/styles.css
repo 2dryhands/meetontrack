@@ -55,7 +55,8 @@
 .meeting-boundary-actions button { min-height: 44px; }
 .meeting-boundary-actions .primary-button { background: var(--accent-strong); color: var(--surface-strong); padding: 10px 16px; border: 0; border-radius: 6px; cursor: pointer; }
 .meeting-boundary-actions button:disabled { opacity: 0.6; cursor: wait; }
-#new-meeting-error { color: var(--danger); }
+#new-meeting-error, .meeting-boundary-dialog [role="alert"] { color: var(--danger); }
+.meeting-boundary-dialog input[type="checkbox"] { width: auto; margin: 0 6px 0 0; }
 .archive-audio-range { line-height: 1.5; color: var(--text); }
 
 @media (prefers-color-scheme: dark) {

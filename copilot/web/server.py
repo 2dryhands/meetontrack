@@ -55,11 +55,12 @@ from meet_participants import meet_active_speaker, meet_participant_labels
 from teams_participants import teams_one_to_one_name, teams_participant_labels
 from first_run import AIReadiness
 from ai_providers import AIChoiceError, AIService, SignIns
+import contact_cards
 import memo_check
 from fact_check import FactChecks, extraction_rules, fetch_text, parse_claims, strip_claims, verify as verify_fact, with_speakers
 from stt import STTService
 from local_context import LocalContext
-from memo_writer import MemoWriter, folder_sources, moment, past_reports, search_words
+from memo_writer import MemoWriter, company_from, folder_sources, moment, outside_attendees, past_reports, search_words
 from private_dirs import private_dir
 from recording_control import RecordingControl
 from call_feed import SPEAKABLE_RULE, analysed_watermark, heard_question, provisional_marks
@@ -2766,6 +2767,69 @@ def memo_language() -> str:
 MEMOS = MemoWriter(MEMOS_FILE, AI, memo_sources, memo_language)
 
 
+def crm_connected() -> bool:
+    """The Twenty channel is on with a URL and a saved key; the key itself is not read."""
+    from delivery_settings import enabled
+    settings = getattr(ARCHIVE, "delivery_settings", None)
+    return settings is not None and enabled(settings.read(), "twenty")
+
+
+def contact_targets() -> list[str]:
+    return contact_cards.targets(crm_connected(), LOCAL_CONTEXT.snapshot())
+
+
+def add_contacts(payload: dict) -> dict:
+    """Add contact (MEETONTRACK-213): the confirmed outside people of an upcoming meeting go to the connected CRM
+    and/or a contact card in a connected folder, then the memo is written again with them as sources. Only the
+    invite's own e-mails are accepted; the names are the ones the person confirmed."""
+    event_id = payload.get("event_id")
+    if not isinstance(event_id, str) or not 0 < len(event_id) <= 1024:
+        raise ValueError("Send event_id: the calendar event of the people to add")
+    meeting = next((m for m in PLANS.agenda()["meetings"] if m.get("event_id") == event_id), None)
+    if meeting is None:
+        raise ValueError("not_an_upcoming_meeting")
+    invited = {str(a.get("email") or "").strip().lower() for a in outside_attendees(meeting.get("attendees") or [])}
+    people: dict[str, dict] = {}
+    for row in payload.get("people") if isinstance(payload.get("people"), list) else []:
+        email = str(row.get("email") or "").strip().lower() if isinstance(row, dict) else ""
+        if email and email in invited and email not in people:
+            company = company_from(email)
+            people[email] = {"name": " ".join(str(row.get("name") or "").split())[:200], "email": email,
+                             "company": company, "domain": email.rpartition("@")[2] if company else ""}
+    if not people:
+        raise ValueError("no_people")
+    where = contact_targets()
+    if not where:
+        raise ValueError("nowhere_to_add")
+    result: dict[str, dict] = {}
+    if "crm" in where:
+        client = twenty_reader()
+        try:
+            if client is None:
+                raise twenty_crm.TwentyError("twenty_settings_required")
+            result["crm"] = twenty_crm.add_contacts(client, list(people.values()))
+        except twenty_crm.TwentyError as error:
+            result["crm"] = {"error": str(error)}
+        TWENTY_CONTEXT.reset()  # a created company changes the cached name lists
+    if "folder" in where:
+        found = contact_cards.pick_folder([str(row.get("path") or "") for row in LOCAL_CONTEXT.snapshot()])
+        try:
+            if found is None:
+                raise OSError("folder_unavailable")
+            result["folder"] = {"written": contact_cards.write_cards(
+                found[0], found[1], list(people.values()), str(meeting.get("title") or ""),
+                str(meeting.get("start") or "")[:10], memo_language())}
+        except OSError:
+            result["folder"] = {"error": "folder_unavailable"}
+    if all("error" in value for value in result.values()):
+        raise ValueError("contact_not_added")
+    try:
+        MEMOS.rebuild(event_id, PLANS.agenda())
+    except ValueError:  # it started meanwhile or got a file plan: nothing to write again
+        pass
+    return result
+
+
 def fact_source(raw: str) -> tuple[str, str | None]:
     """The cited URL as given (query kept, fragment dropped) when safe_url accepts its host."""
     url = urldefrag(raw.strip()).url if safe_url(raw) else ""
@@ -3018,7 +3082,14 @@ def agenda_payload(now=None) -> dict:
     if supported:
         SKIPS.clip(agenda["meetings"], restore=complete_agenda(agenda, state))
     agenda["skip_recording_supported"] = supported
-    agenda["meetings"] = [{**meeting, "skip_recording": supported and SKIPS.skipped(meeting)}
+    agenda["contact_targets"] = contact_targets()  # where Add contact writes; none: no button (MEETONTRACK-213)
+    # The invite's description stays on the server: the page never shows it.
+    agenda["meetings"] = [{**{k: v for k, v in meeting.items() if k != "description"},
+                           "skip_recording": supported and SKIPS.skipped(meeting),
+                           # Add contact prefills its dialog with these: the invite's outside people.
+                           "contact_people": [{"name": str(a.get("name") or ""), "email": str(a.get("email") or "")}
+                                              for a in outside_attendees(meeting.get("attendees") or []) if a.get("email")]
+                           if agenda["contact_targets"] and (meeting.get("memo") or {}).get("from_invite") else []}
                           for meeting in agenda["meetings"]]
     return agenda
 
@@ -3901,6 +3972,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Send event_id: the calendar event of the memo to write again")
                 MEMOS.rebuild(event_id, PLANS.agenda())  # ValueError (400) unless upcoming, external, no file plan
                 self._json({"ok": True})
+            elif path == "/api/contacts":
+                self._json({"ok": True, **add_contacts(payload)})
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
         except (BoundaryConflict, BoundaryUnavailable) as exc:

@@ -104,7 +104,7 @@ class FakeAI:
 NOW = datetime.now().astimezone()
 START = (NOW + timedelta(hours=3)).isoformat(timespec="seconds")
 MEMO_KEYS = {"state", "goal", "questions", "background", "source_count",
-             "plan_id", "written_by", "since", "reason", "retry_at"}
+             "plan_id", "written_by", "since", "reason", "retry_at", "from_invite"}
 APP_PLAN = {"id": "app-0123456789abcdef", "event_id": "ev1", "written_by": "app", "starts_at": START,
             "title": "Pilot review", "intro": "Agree the pilot scope.", "meeting_link": "",
             "attendee_aliases": ["Anna Petrova"], "title_aliases": ["Pilot review"], "source_label": "MeetOnTrack",
@@ -126,7 +126,7 @@ class StoreTests(unittest.TestCase):
         return MemoWriter(self.path, FakeAI(), lambda m: [], lambda: "en")
 
     def test_crash_between_write_and_rename_keeps_previous_file(self):
-        self.writer._update("ev1", state="nothing_found", start=START)
+        self.writer._update("ev1", state="failed", start=START)
         before = self.path.read_bytes()
         with patch("pathlib.Path.replace", side_effect=OSError("disk")):
             with self.assertRaises(OSError):
@@ -134,10 +134,10 @@ class StoreTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.writer._update("ev2", state="failed", reason="error")
         self.assertEqual(self.path.read_bytes(), before)
-        self.assertEqual(self.writer.events["ev1"]["state"], "nothing_found")
+        self.assertEqual(self.writer.events["ev1"]["state"], "failed")
         self.assertNotIn("ev2", self.writer.events)
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(json.loads(before)["events"]["ev1"]["state"], "nothing_found")
+        self.assertEqual(json.loads(before)["events"]["ev1"]["state"], "failed")
 
     def test_preparing_on_disk_becomes_retryable_failure(self):
         writer = self._stored({"ev1": {"state": "preparing", "start": START, "since": START, "attempts": 0}})
@@ -152,16 +152,16 @@ class StoreTests(unittest.TestCase):
     def test_old_entries_are_pruned(self):
         old = (NOW - timedelta(days=3)).isoformat(timespec="seconds")
         recent = (NOW - timedelta(days=1)).isoformat(timespec="seconds")
-        writer = self._stored({"old": {"state": "nothing_found", "start": old},
-                               "recent": {"state": "nothing_found", "start": recent}})
-        writer._update("ev1", state="nothing_found", start=START)
+        writer = self._stored({"old": {"state": "failed", "start": old},
+                               "recent": {"state": "failed", "start": recent}})
+        writer._update("ev1", state="failed", start=START)
         self.assertEqual(set(writer.events), {"recent", "ev1"})
         self.assertEqual(set(json.loads(self.path.read_text())["events"]), {"recent", "ev1"})
-        writer._update("stale", state="nothing_found", start=old)
+        writer._update("stale", state="failed", start=old)
         self.assertNotIn("stale", writer.events)
 
     def test_new_entry_carries_every_stored_field(self):
-        self.writer._update("ev1", state="nothing_found", start=START)
+        self.writer._update("ev1", state="failed", start=START)
         self.assertEqual(set(self.writer.events["ev1"]), {
             "state", "start", "since", "reason", "retry_at", "attempts", "rebuild", "rechecked", "signature",
             "language", "provider", "model", "written_at", "digest", "plan", "choice_key"})
@@ -210,10 +210,6 @@ class StoreTests(unittest.TestCase):
             self.writer._update("ev1", state="preparing", start=START, since=since)
             result = memo()
             self.assertEqual((result["state"], result["since"]), ("preparing", since))
-        with self.subTest("nothing_found"):
-            self.writer._update("ev1", state="nothing_found", since=None)
-            result = memo()
-            self.assertEqual((result["state"], result["source_count"], result["goal"]), ("nothing_found", 0, ""))
         with self.subTest("failed"):
             self.writer._update("ev1", state="failed", reason="ai_needs_choice", retry_at=retry,
                                 digest={"goal": "Old goal", "questions": [], "background": "", "source_count": 2})
@@ -226,7 +222,7 @@ class StoreTests(unittest.TestCase):
             self.writer._update("ev1", state="ready", reason="", retry_at=None, digest=digest, plan=APP_PLAN)
             self.assertEqual(memo(hits=[APP_PLAN]), {
                 "state": "ready", **digest, "plan_id": APP_PLAN["id"], "written_by": "app",
-                "since": None, "reason": "", "retry_at": None})
+                "since": None, "reason": "", "retry_at": None, "from_invite": False})
         with self.subTest("file hit"):
             result = memo(hits=[file_plan])
             self.assertEqual((result["state"], result["written_by"], result["plan_id"]),
@@ -635,13 +631,60 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(self.gather.count, 3)
         self.assertFalse(self.writer.events["ev1"]["rechecked"])
 
-    def test_no_sources_means_no_run(self):
+    def test_no_sources_writes_the_memo_from_the_invite(self):
+        """MEETONTRACK-213: nothing in the sources is never "nothing found": the AI writes from the invite alone."""
         self.gather.result = []
+        self.agenda["meetings"][0].update(description="<p>Agenda: pilot scope and timeline</p>",
+                                          organizer={"email": "anna@example-llc.com", "name": "Anna Petrova"})
+        self.ai.answer = json.dumps({"goal": {"text": "Agree the pilot scope", "sources": ["S1"]},
+                                     "questions": [{"text": "What is the timeline?", "sources": ["S1"]}]})
         self.tick(NOW)
-        self.assertEqual((self.writer.events["ev1"]["state"], self.ai.calls), ("nothing_found", []))
-        self.assertEqual(self.writer.memo_for(self.agenda["meetings"][0], [], NOW)["state"], "nothing_found")
+        e = self.writer.events["ev1"]
+        self.assertEqual((e["state"], len(self.ai.calls)), ("ready", 1))
+        prompt = self.ai.calls[0][1].rpartition("Sources: ")[2]
+        self.assertIn('"kind": "invite"', prompt)
+        self.assertIn("Agenda: Agenda: pilot scope and timeline", prompt)
+        self.assertIn("Organizer: Anna Petrova", prompt)
+        self.assertIn("anna@example-llc.com> (example-llc.com)", prompt)
+        self.assertIn("Call link: in the invite", prompt)
+        self.assertNotIn("<p>", prompt)
+        self.assertIn("## Not known yet", e["plan"]["memo_markdown"])
+        memo = self.writer.memo_for(self.agenda["meetings"][0], [], NOW)
+        self.assertEqual((memo["state"], memo["goal"], memo["from_invite"]), ("ready", "Agree the pilot scope", True))
         self.tick(NOW + timedelta(minutes=5))
-        self.assertEqual(self.gather.count, 1)
+        self.assertEqual((self.gather.count, len(self.ai.calls)), (1, 1))
+
+    def test_no_sources_and_no_ai_shows_the_invite_facts_and_questions(self):
+        """Without a ready AI the invite's facts and questions stand, not an empty state; a ready choice later
+        writes the AI memo over them."""
+        self.gather.result = []
+        self.ai.state = "needs_choice"
+        self.lang = "ru"
+        self.tick(NOW)
+        e = self.writer.events["ev1"]
+        self.assertEqual((e["state"], e["reason"], self.ai.calls), ("ready", "ai_needs_choice", []))
+        memo = self.writer.memo_for(self.agenda["meetings"][0], [], NOW)
+        self.assertEqual((memo["state"], memo["from_invite"], len(memo["questions"])), ("ready", True, 3))
+        self.assertIn("Anna Petrova", memo["goal"])
+        self.assertIn("example-llc", memo["questions"][1])
+        markdown = e["plan"]["memo_markdown"]
+        self.assertTrue(markdown.startswith("**Цель встречи.** "))
+        for line in ("## Из приглашения", "Ссылка на звонок: есть в приглашении", "## Пока неизвестно",
+                     "В приглашении не сказано, зачем звонок.", "## Вопросы к встрече"):
+            self.assertIn(line, markdown)
+        self.assertEqual([p["event_id"] for p in self.writer.plans()], ["ev1"])
+        self.ai.state, self.ai.key = "ready", "k2"
+        self.ai.answer = json.dumps({"goal": {"text": "Agree the pilot scope", "sources": ["S1"]}})
+        self.tick(NOW + timedelta(minutes=1))
+        self.assertEqual((len(self.ai.calls), self.writer.events["ev1"]["digest"]["goal"]), (1, "Agree the pilot scope"))
+
+    def test_old_nothing_found_entry_is_written_again(self):
+        self.writer._update("ev1", state="nothing_found", start=EV_START.isoformat())
+        _, gather, writer = self.fresh()
+        gather.result = []
+        self.assertNotIn("ev1", writer.events)
+        self.tick(NOW, writer=writer)
+        self.assertEqual(writer.events["ev1"]["state"], "ready")
 
     def test_recheck_two_hours_before_runs_only_if_sources_changed(self):
         self.tick(EV_START - timedelta(hours=5))
@@ -680,13 +723,16 @@ class LoopTests(unittest.TestCase):
         self.assertEqual((e["state"], e["reason"], e["plan"]), ("failed", "ai_no_answer", None))
         self.assertEqual(self.writer.plans(), [])
 
-    def test_answer_with_no_supported_goal_is_nothing_found_not_a_failure(self):
-        """MEETONTRACK-201: the sources name the people but support no goal. No failure, no retry, one run."""
+    def test_answer_with_no_supported_goal_is_the_invite_memo_not_a_failure(self):
+        """MEETONTRACK-201/213: the sources name the people but support no goal. No failure, no retry, one run:
+        the memo is written from the invite without the AI, not "nothing found"."""
         self.ai.answer = '{"goal":{"text":"","sources":[]},"background":null,"last_contact":null,"questions":[],"risks":[]}'
         self.tick(NOW)
         self.tick(NOW + timedelta(minutes=30))
         e = self.writer.events["ev1"]
-        self.assertEqual((e["state"], e["reason"], e["retry_at"], e["plan"]), ("nothing_found", "", None, None))
+        self.assertEqual((e["state"], e["reason"], e["retry_at"]), ("ready", "", None))
+        self.assertTrue(e["digest"]["from_invite"])
+        self.assertNotIn("have nothing about", e["plan"]["memo_markdown"])  # the sources were not empty
         self.assertEqual(len(self.ai.calls), 1)
         self.assertTrue(e["model"])
 

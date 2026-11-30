@@ -289,7 +289,55 @@ const homeMarks = (memoView, line) => {
   return marks ? [" ", textNode("span", "marks", marks)] : [];
 };
 
-function homeRow(meeting, { next, now, supported, id, recording, stale, problem }) {
+// Add contact (MEETONTRACK-213): one dialog with the invite's outside people, names editable, then one click writes
+// them to the connected CRM and/or folder; the server then writes the memo again with them as sources.
+function homeAddContact(meeting, targets, opener) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "meeting-boundary-dialog";
+  const heading = textNode("h2", "", t("home.add_contact"));
+  heading.id = "home-contact-heading";
+  dialog.setAttribute("aria-labelledby", heading.id);
+  dialog.append(heading, textNode("p", "", t(`home.add_contact_where.${targets.join("_")}`)));
+  const rows = meeting.contact_people.map(person => {
+    const box = Object.assign(document.createElement("input"), { type: "checkbox", checked: true });
+    const label = document.createElement("label");
+    label.append(box, " ", homeBreakable("span", "", person.email));
+    const name = Object.assign(document.createElement("input"), { type: "text", value: person.name || "", maxLength: 200 });
+    name.setAttribute("aria-label", t("home.add_contact_name", { email: person.email }));
+    dialog.append(label, name);
+    return { box, name, email: person.email };
+  });
+  const error = textNode("p", "", "");
+  error.setAttribute("role", "alert");
+  const buttons = textNode("div", "meeting-boundary-actions", "");
+  const cancel = textNode("button", "quiet-button", t("meeting.cancel"));
+  const confirm = textNode("button", "primary-button", t("home.add_contact_confirm"));
+  cancel.type = confirm.type = "button";
+  cancel.addEventListener("click", () => dialog.close());
+  confirm.addEventListener("click", async () => {
+    const people = rows.filter(row => row.box.checked).map(row => ({ email: row.email, name: row.name.value.trim() }));
+    if (!people.length) return dialog.close();
+    confirm.disabled = true;
+    try {
+      await post("/api/contacts", { event_id: meeting.event_id, people });
+      dialog.close();
+      await refreshAgenda();
+    } catch {
+      error.textContent = t("home.add_contact_failed");
+      confirm.disabled = false;
+    }
+  });
+  buttons.append(cancel, confirm);
+  dialog.append(error, buttons);
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    if (opener.isConnected) opener.focus();
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function homeRow(meeting, { next, now, supported, id, recording, stale, problem, contacts }) {
   const key = homeKey(meeting);
   const memo = meeting.memo || memoFromPlans(meeting);
   const plan = (meeting.plans || []).find(item => item.id === memo.plan_id);
@@ -337,6 +385,11 @@ function homeRow(meeting, { next, now, supported, id, recording, stale, problem 
       main.append(background);
     }
     if (memoView) actions.append(memoView.button);
+    // Written from the invite alone: the people can be added where the person keeps contacts, if anywhere is connected.
+    if (memo.from_invite && meeting.event_id && contacts?.length && meeting.contact_people?.length) {
+      actions.append(homeButton(t("home.add_contact"), "ql", `${key}|contact`,
+        event => homeAddContact(meeting, contacts, event.currentTarget)));
+    }
   } else if (memo.state === "preparing") {
     const status = document.createElement("p");
     status.className = "state";
@@ -351,8 +404,7 @@ function homeRow(meeting, { next, now, supported, id, recording, stale, problem 
     status.className = "state";
     status.append(textNode("span", "lead", t("home.nothing_found")));
     main.append(status);
-    actions.append(homeButton(t("home.connect_mail"), "", `${key}|mail`, event => homeConnectGoogle("gmail", event.currentTarget)),
-      homeButton(t("home.connect_folder"), "ql", `${key}|folder`, homeConnectFolder));
+    actions.append(homeButton(t("home.connect_folder"), "ql", `${key}|folder`, homeConnectFolder));
   } else if (memo.state === "failed") {
     const reason = ["ai_no_answer", "ai_needs_choice", "timeout", "error"].includes(memo.reason) ? memo.reason : "error";
     const status = document.createElement("p");
@@ -479,7 +531,7 @@ function renderHome(agenda, state, now = Date.now()) {
     const title = homeDayTitle(meeting.start, now);
     if (title !== day) column.append(textNode("h2", "day", (day = title)));
     column.append(homeRow(meeting, { next: meeting === next, now, supported: agenda.skip_recording_supported, id: `home-memo-${index++}`,
-      recording, stale, problem }));
+      recording, stale, problem, contacts: agenda.contact_targets }));
   }
   failedDays.forEach(failedDay);
   if (unscheduled.length) {
