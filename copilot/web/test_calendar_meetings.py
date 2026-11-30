@@ -142,6 +142,45 @@ class OAuthCalendarTests(unittest.TestCase):
         self.assertEqual(CalendarMeetings(executable="/bin/gws", oauth=lambda: mail_only).state(), "not_connected")
 
 
+class NotACallTests(unittest.TestCase):
+    """MEETONTRACK-212: free events and non-default event types are not calls."""
+
+    def titles(self, *items):
+        oauth = FakeOAuth(answer={"items": list(items)})
+        return [e["title"] for e in CalendarMeetings(oauth=lambda: oauth).for_day(date(2026, 11, 26))]
+
+    def event(self, summary, **extra):
+        return {"id": summary, "summary": summary, "start": EVENT["start"], "end": EVENT["end"],
+                "attendees": [{"email": "visitor@example.com", "displayName": "Visitor"}], **extra}
+
+    def test_free_event_without_link_is_dropped(self):
+        # A recurring home visit booked by someone else: free, no call link. Recurrence alone is no reason.
+        self.assertEqual(self.titles(self.event("Home visit", transparency="transparent",
+                                                recurringEventId="series-1", location="Home")), [])
+
+    def test_free_event_with_meet_link_stays(self):
+        self.assertEqual(self.titles(self.event("Free call", transparency="transparent",
+                                                hangoutLink="https://meet.google.com/abc-defg-hij")), ["Free call"])
+        conference = {"entryPoints": [{"uri": "https://zoom.us/j/123"}]}
+        events = CalendarMeetings(oauth=lambda: FakeOAuth(answer={"items": [
+            self.event("Zoom", transparency="transparent", conferenceData=conference)]})).for_day(date(2026, 11, 26))
+        self.assertEqual(events[0]["link"], "https://zoom.us/j/123")
+
+    def test_out_of_office_is_dropped(self):
+        self.assertEqual(self.titles(self.event("Away", eventType="outOfOffice"),
+                                     self.event("Focus", eventType="focusTime")), [])
+
+    def test_normal_event_stays(self):
+        self.assertEqual(self.titles(self.event("Review", eventType="default"), self.event("Sync")), ["Review", "Sync"])
+
+    def test_fields_ask_for_what_the_rule_reads(self):
+        oauth = FakeOAuth(answer={"items": []})
+        CalendarMeetings(oauth=lambda: oauth).for_day(date(2026, 11, 26))
+        fields = oauth.calls[0][3]["fields"]
+        for name in ("transparency", "eventType", "conferenceData(entryPoints(uri))"):
+            self.assertIn(name, fields)
+
+
 class NamedProfileCalendarTests(unittest.TestCase):
     """MEETONTRACK-186: a chosen gws profile is read through its own wrapper, as Google context is."""
 

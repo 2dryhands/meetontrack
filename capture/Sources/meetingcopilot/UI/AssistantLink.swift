@@ -9,10 +9,12 @@ enum AssistantLink {
 
     @MainActor private static var window: AssistantWindow?
 
-    @MainActor static func open() {
+    /// `query` (e.g. `meeting=<id>&reason=needs_choice`) opens one meeting's
+    /// report instead of the home page (MEETONTRACK-211).
+    @MainActor static func open(query: String? = nil) {
         let window = window ?? AssistantWindow(server: .shared)
         Self.window = window
-        window.show()
+        window.show(query: query)
     }
 }
 
@@ -65,8 +67,11 @@ final class AssistantWindow: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
-    func show() {
-        if !loaded { load() }
+    func show(query: String? = nil) {
+        if let query, server.isReady {
+            loaded = true
+            loadAssistant(query: query)
+        } else if !loaded { load() }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
@@ -84,8 +89,10 @@ final class AssistantWindow: NSObject, WKNavigationDelegate, WKUIDelegate {
         loadAssistant()
     }
 
-    private func loadAssistant() {
-        webView.load(URLRequest(url: server.url))
+    private func loadAssistant(query: String? = nil) {
+        var components = URLComponents(url: server.url, resolvingAgainstBaseURL: false)
+        components?.percentEncodedQuery = query
+        webView.load(URLRequest(url: components?.url ?? server.url))
     }
 
     private static var startingText: String {

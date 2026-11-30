@@ -47,6 +47,7 @@ final class MenuBarController {
     var onShowRecordings: (() -> Void)?
     var onShowWindow: (() -> Void)?
     var onOpenAssistant: (() -> Void)?
+    var onOpenAttention: (() -> Void)?
     var onShowSettings: (() -> Void)?
     var onShowSetup: (() -> Void)?
     var onCheckForUpdates: (() -> Void)?
@@ -72,8 +73,8 @@ final class MenuBarController {
         releaseSeparator.isHidden = true
         menu.addItem(releaseSeparator)
 
-        // Clicking it opens the assistant, where each problem has its button.
-        attentionItem = NSMenuItem(title: "", action: #selector(openAssistantClicked), keyEquivalent: "")
+        // Clicking it opens the assistant on the problem itself (MEETONTRACK-211).
+        attentionItem = NSMenuItem(title: "", action: #selector(attentionClicked), keyEquivalent: "")
         attentionItem.isHidden = true
         menu.addItem(attentionItem)
 
@@ -353,6 +354,7 @@ final class MenuBarController {
     }
 
     @objc private func openAssistantClicked() { onOpenAssistant?() }
+    @objc private func attentionClicked() { (onOpenAttention ?? onOpenAssistant)?() }
     @objc private func toggleClicked() { onToggle?() }
     @objc private func pauseClicked() { onTogglePause?() }
     @objc private func autoRecordClicked() { onToggleAutoRecord?() }

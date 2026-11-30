@@ -19,6 +19,15 @@ MEETING_URL_RE = re.compile(
 )
 
 
+def is_call(raw: dict, *, has_link: bool) -> bool:
+    """Out-of-office, focus time and working-location blocks are never calls, and neither is an event marked
+    "free" with no call link, such as a visit at home (MEETONTRACK-212). A free event with a call link stays a call;
+    recurrence alone says nothing."""
+    if (raw.get("eventType") or "default") != "default":
+        return False
+    return raw.get("transparency") != "transparent" or has_link
+
+
 class CalendarUnavailable(Exception):
     """The calendar could not be read (sign-in or gws failed, timed out or answered nonsense): not an empty day."""
 
@@ -140,7 +149,8 @@ class CalendarMeetings:
             "calendarId": "primary", "timeMin": start.isoformat(),
             "timeMax": end.isoformat(), "singleEvents": True,
             "maxResults": 100,
-            "fields": "items(id,summary,start,end,location,description,hangoutLink,attendees(email,displayName,self,resource))",
+            "fields": "items(id,summary,start,end,location,description,hangoutLink,transparency,eventType,"
+                      "conferenceData(entryPoints(uri)),attendees(email,displayName,self,resource))",
         }
         events: list[dict] = []
         try:
@@ -167,8 +177,14 @@ class CalendarMeetings:
                     continue
                 if event_start.tzinfo is None or event_end.tzinfo is None:
                     continue
-                location = " ".join(str(raw.get(k) or "") for k in ("location", "description", "hangoutLink"))
+                conference = raw.get("conferenceData") if isinstance(raw.get("conferenceData"), dict) else {}
+                points = conference.get("entryPoints") if isinstance(conference.get("entryPoints"), list) else []
+                entry_points = [str(point.get("uri") or "") for point in points if isinstance(point, dict)]
+                location = " ".join([*(str(raw.get(k) or "") for k in ("location", "description", "hangoutLink")),
+                                     *entry_points])
                 match = MEETING_URL_RE.search(location)
+                if not is_call(raw, has_link=bool(match or raw.get("hangoutLink") or any(entry_points))):
+                    continue
                 events.append({
                     "id": str(raw.get("id") or "")[:1024],
                     "title": str(raw.get("summary") or "")[:250],

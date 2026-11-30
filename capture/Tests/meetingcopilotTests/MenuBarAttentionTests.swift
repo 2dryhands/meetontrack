@@ -18,9 +18,27 @@ struct MenuBarAttentionTests {
         #expect(two?.contains("1") == true)
         #expect(DeliveryAttention.line(delivery: ["stuck_recordings": [["reason": "dead"]]]) != nil)
         let signIn = DeliveryAttention.line(delivery: [
-            "channels": ["gmail": ["issues": [["meeting_id": "a", "reason": "auth_required"]]]],
+            "channels": ["gmail": ["issues": [["meeting_id": "a", "reason": "auth_required", "title": "Weekly sync"]]]],
         ])
-        #expect(signIn?.contains("1") == true)
+        #expect(signIn?.contains("Weekly sync") == true)
+    }
+
+    @Test("A report waiting for a CRM choice is named and its click opens that report (MEETONTRACK-211)")
+    func blockedReportLink() {
+        let delivery: [String: Any] = ["channels": [
+            "twenty": ["issues": [["meeting_id": "m-2", "reason": "needs_choice", "title": "Demo call"]]],
+            "gmail": ["issues": [["meeting_id": "m-1", "reason": "retry_expired"]]],
+            "drive": ["issues": [["meeting_id": "m-2", "reason": "auth_required", "title": "Demo call"]]],
+        ]]
+        let line = DeliveryAttention.line(delivery: delivery)
+        #expect(line?.contains("Demo call") == true)
+        // The same meeting blocked on two channels is one report, not "and 1 more".
+        #expect(line?.contains("1") == false)
+        // Channels are read in a stable order: drive before twenty.
+        #expect(DeliveryAttention.link(delivery: delivery) == "meeting=m-2&reason=auth_required")
+        let crm: [String: Any] = ["channels": ["twenty": ["issues": [["meeting_id": "a b&c", "reason": "needs_choice"]]]]]
+        #expect(DeliveryAttention.link(delivery: crm) == "meeting=a%20b%26c&reason=needs_choice")
+        #expect(DeliveryAttention.link(delivery: ["undelivered": [["meeting_id": "x"]]]) == nil)
     }
 
     @Test("A problem turns the idle icon into an alert and puts its line on top of the menu")

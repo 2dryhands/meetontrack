@@ -218,9 +218,17 @@ final class CalendarWatcher {
             attendees: attendees,
             remoteAttendees: remoteAttendees,
             link: link,
-            looksLikeCall: !remoteAttendees.isEmpty
-                || Self.conferenceMarkers.contains { haystack.contains($0) }
+            looksLikeCall: Self.looksLikeCall(hasOthers: !remoteAttendees.isEmpty,
+                                              text: haystack, free: event.availability == .free)
         )
+    }
+
+    /// Other people or a call link make a call, except an event marked "free"
+    /// with no call link: a visit at home, not something to record
+    /// (MEETONTRACK-212). A free event with a call link is still a call.
+    nonisolated static func looksLikeCall(hasOthers: Bool, text: String, free: Bool) -> Bool {
+        let link = conferenceMarkers.contains { text.lowercased().contains($0) }
+        return link || (hasOthers && !free)
     }
 
     private static func currentUserDeclined(_ event: EKEvent) -> Bool {

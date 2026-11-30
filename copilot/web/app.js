@@ -4210,8 +4210,25 @@ document.querySelector("#google-search-form").addEventListener("submit", async e
   finally { googleControls(false); }
 });
 
+// The menu bar's "reports wait for you" opens here (MEETONTRACK-211): /?meeting=<id>&reason=<reason>.
+// A sign-in waits in the delivery settings; a CRM choice waits in that meeting's report.
+async function openFromLink() {
+  const params = new URLSearchParams(location.search);
+  const meetingId = params.get("meeting");
+  if (!meetingId) return;
+  history.replaceState(null, "", location.pathname);  // A reload must not open it again.
+  if (params.get("reason") === "auth_required") return openDeliverySettings();
+  selectedArchiveMeeting = meetingId;
+  await openArchive();
+  if (selectedArchiveMeeting !== meetingId) await loadArchiveMeeting(meetingId);
+  const choice = elements.archiveDetail.querySelector(".twenty-controls input[type=search]");
+  (choice?.parentElement || elements.archiveDetail.querySelector(".delivery-retry-controls"))?.scrollIntoView({ block: "center" });
+  choice?.focus({ preventScroll: true });
+}
+
 applyLanguage();
 void state();
+void openFromLink();
 void refreshAgenda();
 setInterval(() => void refreshAgenda(), 60000);
 // Freshness must expire even when a request never returns. An old response

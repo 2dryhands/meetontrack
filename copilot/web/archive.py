@@ -1674,6 +1674,10 @@ class MeetingArchive:
         uncertain: set[str] = set()
         missing: set[str] = set()
         for channel, item in health["channels"].items():
+            # A sign-in or a CRM choice names its meeting, so the menu bar can say which (MEETONTRACK-211).
+            item["issues"] = [{**issue, **self._delivery_label(issue["meeting_id"])}
+                              if issue["reason"] in {"auth_required", "needs_choice"} else issue
+                              for issue in item["issues"]]
             for issue in item["issues"]:
                 if issue["reason"] in {"retry_expired", "outcome_unknown", "report_missing"}:
                     undelivered.setdefault(issue["meeting_id"], []).append(retry_names[channel])

@@ -469,11 +469,14 @@ final class AppController {
     private lazy var releaseNotice = ReleaseNotice { [weak self] in self?.menuBar.updateRelease($0) }
     /// What the menu bar flags: delivery from the server, capture from this
     /// recording (MEETONTRACK-189 P2-21).
-    private lazy var deliveryAttention = DeliveryAttention { [weak self] line in
+    private lazy var deliveryAttention = DeliveryAttention { [weak self] line, link in
         self?.deliveryLine = line
+        self?.deliveryLink = link
         self?.refreshAttention()
     }
     private var deliveryLine: String?
+    /// The assistant query that opens the report waiting for the person (MEETONTRACK-211).
+    private var deliveryLink: String?
     private var captureLines: [String: String] = [:]
 
     private func refreshAttention() {
@@ -555,6 +558,7 @@ final class AppController {
         menuBar.onShowRecordings = { [weak self] in self?.showRecordings() }
         menuBar.onShowWindow = { [weak self] in self?.showWindow() }
         menuBar.onOpenAssistant = { AssistantLink.open() }
+        menuBar.onOpenAttention = { [weak self] in AssistantLink.open(query: self?.deliveryLink) }
         menuBar.onShowSettings = { [weak self] in self?.showSettings() }
         menuBar.onShowSetup = { [weak self] in self?.showSetup() }
         menuBar.onCheckForUpdates = { [weak self] in self?.updates.checkForUpdates() }
